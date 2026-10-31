@@ -41,13 +41,25 @@ git config --global core.autocrlf true
 
 > `true` 的含义：检出时 LF→CRLF，提交时 CRLF→LF。仓库里永远存 LF，本地永远 CRLF。Windows + VS Code + Keil/CubeMX 混合环境这是唯一省心的设置。
 
+### 1.1b 让中文文件名正常显示
+
+本仓库里有中文文件名（`README-仓库级中间件.md`、`archive/.../MY_BOARD-配置核查.md`）。Git 默认会把它们转义成八进制乱码，`git status` 和 `git ls-files` 里全是 `\344\273\223` 这种鬼东西。
+
+```bash
+git config core.quotepath false     # 只对本仓库生效
+```
+
+设完再跑一次 `git ls-files`，中文就正常显示了。**已为当前仓库设置好**，换电脑要重设。
+
+> 这条只影响**显示**，不影响文件名本身。不加也只是看着难受，功能没问题。
+
 ### 1.2 建仓库
 
 ```bash
-cd D:/workbuddytemp/STM32F429DISCOVERY
+cd D:/workbuddytemp/STM32F429DISCOVERY/MY_BOARD/STM32F429
 git init
 git add -A
-git commit -m "初始提交：B0 工程 + 文档骨架"
+git commit -m "初始提交：B0 工程 + 五篇主文档 + BSP 骨架"
 ```
 
 ### 1.3 验证提交范围对不对（**必须做**）
@@ -246,25 +258,25 @@ git switch backup-20261101
 
 ## 6. 这个工程特有的坑
 
-### 坑 0：仓库搬迁后 `build/` 必须删掉重配 ⚠️
+### 坑 0：工程目录搬家后，`build/` 缓存会失效
 
-**背景**：2026-11-01 仓库结构做过一次调整，工程从 `MY_BOARD/STM32F429/` 提升为**仓库根**。路径变了，但 `build/` 里存的全是**绝对路径**（CMake 的 `CMakeCache.txt`、Ninja 的 `build.ninja` 都硬编码了旧位置）。
+**背景**：2026-11-01 仓库结构做过一次调整，工程从 `MY_BOARD/STM32F429/` 提升为**仓库根**。`build/` 里存的全是**绝对路径**（CMake 的 `CMakeCache.txt`、Ninja 的 `build.ninja`）。只要 `CMAKE_HOME_DIRECTORY` 变了，缓存就作废。
 
-**现象**：直接 `cmake --build` 会报各种找不到文件、或编译了旧路径下的源文件。
+**现象**：直接 `cmake --build` 报找不到文件，或者编译的仍是旧位置下的源文件。
 
 **处理**：
 
 ```bash
-rm -rf build          # 删掉旧缓存
-cmake --preset Debug  # 重新配置（会用新的 sourceDir）
+rm -rf build          # 或 CMake: Delete Cache and Reconfigure
+cmake --preset Debug  # 重新配置
 cmake --build build/Debug
 ```
 
-在 VS Code 里对应：`Ctrl+Shift+P` → `CMake: Delete Cache and Reconfigure`。
-
-> **为什么必须删而不是「改一下配置」**：`build.ninja` 里几百条规则全是绝对路径，逐条改不现实。CMake 的设计就是缓存可丢弃——删了重配只要几十秒。
+> **已验证**：本次搬迁后已重新配置并编译通过（ELF 于 2026-11-01 00:33 生成），`CMAKE_HOME_DIRECTORY` 指向新路径。**当前 `build/` 是有效的，不要再删。**
 >
-> 这也是 `build/` 该被 `.gitignore` 挡住的根本原因：**它不可移植**，换台电脑、换个目录就废。
+> **为什么是「删」而不是「改配置」**：`build.ninja` 里几百条规则全是绝对路径，逐条改不现实。CMake 的缓存本来就是可丢弃的，删了重配只要几十秒。
+>
+> **这也正是 `build/` 必须被 `.gitignore` 挡住的根本原因**：它不可移植。换台电脑、换个目录、甚至换个用户名，缓存就全废了。
 
 ---
 

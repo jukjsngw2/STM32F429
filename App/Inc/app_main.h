@@ -44,9 +44,17 @@ typedef enum
 /** @brief 应用主循环的心跳周期（ms）。B0 阶段只用来闪灯，后续由各业务自己调整 */
 #define APP_HEARTBEAT_MS        500U
 
+/**
+  * @brief 按键扫描周期（ms）
+  * @note  决定按键响应延迟。10ms 是常见取值：
+  *        足够快（人感知不到延迟），又不会太频繁浪费 CPU。
+  *        配合 BSP_KEY_DEBOUNCE_MS=20，总响应约 20~30ms。
+  */
+#define APP_KEY_SCAN_MS         10U
+
 /** @brief 版本号。每次提交有意义的改动时递增，方便从串口日志确认烧的是哪一版 */
 #define APP_VERSION_MAJOR       0
-#define APP_VERSION_MINOR       1
+#define APP_VERSION_MINOR       2
 #define APP_VERSION_PATCH       0
 
 /* Exported macro ------------------------------------------------------------*/

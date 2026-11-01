@@ -8,7 +8,7 @@
 
 ---
 
-## 当前状态（B0.1 骨架已建立，2026-11-01）
+## 当前状态（B0.2：LED + 按键已实现，2026-11-01）
 
 骨架已建好并**通过实际编译验证**（`arm-none-eabi-gcc 14.3.1`，零警告）。
 
@@ -16,18 +16,43 @@
 |---|---|---|
 | `u429_disco_01/Inc/bsp_common.h` | ✅ 完整 | BSP 统一错误码、日志宏、`BSP_CHECK` |
 | `u429_disco_01/Src/bsp_common.c` | ✅ 完整 | `BSP_StatusToStr()` |
+| **`u429_disco_01/Inc+Src/bsp_led.*`** | **✅ 完整** | LD3绿(PG13) / LD4红(PG14)，**封装 active-low** |
+| **`u429_disco_01/Inc+Src/bsp_key.*`** | **✅ 完整** | B1(PA0)，**重配为输入+上拉**，20ms 软件消抖 |
 | `u429_disco_01/Inc+Src/bsp_sdram.*` | 🔲 占位 | 头文件参数齐全；实现返回 `ERR_NOT_INIT`，B0.3 写 |
 | `u429_disco_01/Inc+Src/bsp_lcd.*` | 🔲 占位 | 同上，B0.3/B0.5 写 |
 | `u429_disco_01/Inc+Src/bsp_gyro.*` | 🔲 占位 | 同上，B0.6 写 |
 | `Components/{l3gd20,ili9341}/` | ⬜ 空 | 只有 `.gitkeep` 和用途说明 |
 | `Framework/{Inc,Src,port}/` | ⬜ 空 | 同上 |
 
+### LED / 按键的两个设计要点
+
+**1. active-low 封装在 BSP 层，上层不用管**
+
+```c
+BSP_LED_Set(BSP_LED_GREEN, BSP_LED_ON);   // 上层只需说"亮"
+// 内部翻译成 HAL_GPIO_WritePin(GPIOG, LD3_Pin, GPIO_PIN_RESET)
+```
+
+"低电平点亮"这个反直觉事实只出现在 `bsp_led.h` 的两行宏里（`BSP_LED_LEVEL_ON/OFF`），
+换板子只改那两行。
+
+**2. 按键必须在运行期覆盖 CubeMX 的配置**
+
+CubeMX 把 PA0 配成了 `GPIO_MODE_EVT_RISING`（事件模式），**这种模式读不到电平**。
+`BSP_KEY_Init()` 里用 `HAL_GPIO_Init` 改成 `GPIO_MODE_INPUT + GPIO_PULLUP`。
+
+放在 BSP 层而不是改 `.ioc` 的好处：CubeMX 重新生成不影响它（运行期覆盖）。
+代价：**看 `.ioc` 看不出真实配置**，所以 `docs/00-hardware.md` 第 3.6 节专门记了这件事。
+
+> ⚠️ 如果以后在 CubeMX 里给 PA0 配了 EXTI0 中断，要回来重新评估这个冲突。
+> 当前 NVIC 里没使能 `EXTI0_IRQn`，所以安全。
+
 **占位函数为什么返回 `BSP_ERR_NOT_INIT` 而不是留空**：空函数体会让调用者以为成功，
 继续用未初始化的外设，最后触发 HardFault 还找不到原因。返回明确错误码，
 日志里一眼看出"这一步还没做"。
 
-> `App_Init()` 目前会依次调用这三个函数并打印结果，**所以它们已经真的被链接进 ELF**。
-> 这样如果 CMake 里路径写错，编译时立刻暴露，而不是等到 B0.3 写实现才发现。
+> `App_Init()` 会依次调用所有 BSP 初始化函数并打印结果，**所以它们都真的被链接进 ELF**。
+> 这样如果 CMake 里路径写错，编译时立刻暴露，而不是等到写实现才发现。
 
 ---
 

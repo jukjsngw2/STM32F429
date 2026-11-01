@@ -64,6 +64,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 
     # ---- BSP 板级：绑本板引脚的部分 ----
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_common.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_led.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_key.c
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_sdram.c
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_lcd.c
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_gyro.c

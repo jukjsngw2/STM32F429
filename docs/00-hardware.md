@@ -143,6 +143,62 @@ F429 SRAM 只有 256 KB，还要放栈、堆、RTOS TCB、LVGL 对象树
 | 对应外设 | USART1 |
 | 用途 | printf 直接输出到 PC，**不需要买 USB-TTL 模块** |
 
+### 3.6 用户 LED 与按键
+
+**这是最容易搞错极性的两个东西，参数必须记牢。**
+
+| 名称 | 引脚 | 颜色 / 类型 | CubeMX 标签 | 有效电平 |
+|---|---|---|---|---|
+| **LD3** | **PG13** | 绿色 LED | `LD3 [Green Led]` | **低电平点亮** |
+| **LD4** | **PG14** | 红色 LED | `LD4 [Red Led]` | **低电平点亮** |
+| **B1** | **PA0** | 蓝色按钮 | `B1 [Blue PushButton]` | **低电平按下** |
+
+**LED 为什么是低电平点亮**
+
+板上 LED 阳极接 3.3V，阴极串限流电阻接 GPIO。所以：
+
+```
+GPIO 输出低  →  LED 两端有压差  →  亮
+GPIO 输出高  →  两端等电位      →  灭
+```
+
+这跟"高电平点亮"的常见教程相反。**上电时如果 LED 常亮，恰恰证明它是 active-low** ——
+因为 CubeMX 生成的 `gpio.c` 里初值是 `GPIO_PIN_RESET`（输出低）。
+
+BSP 层已把这件事封装掉：调用 `BSP_LED_Set(BSP_LED_GREEN, BSP_LED_ON)`
+内部会翻译成低电平，上层不用关心。
+
+**PA0 的两个坑（实测确认）**
+
+1. **CubeMX 把它配成了 `GPIO_MODE_EVT_RISING`（事件模式）**
+   这种模式只用于 EXTI 事件触发，**不把引脚状态同步到 IDR**。
+   直接 `HAL_GPIO_ReadPin` 永远返回 0，按键怎么按都读不到。
+
+   已确认 `.ioc` 的 NVIC 段里**没有使能 `EXTI0_IRQn`**，所以 PA0 实际没被任何功能占用，
+   可以安全重配。`BSP_KEY_Init()` 里用 `HAL_GPIO_Init` 改成 `GPIO_MODE_INPUT + GPIO_PULLUP`。
+
+2. **板上没有外部上拉电阻**（`.ioc` 里是 `GPIO_NOPULL`）
+   不配上拉引脚浮空，读值随机跳变，表现为"按键自己乱触发"。必须开内部上拉。
+
+> ⚠️ 如果以后在 CubeMX 里主动给 PA0 配了 EXTI0 中断，要回来重新评估这个重配是否冲突。
+> 当前不需要，因为 `BSP_KEY_GetEvent()` 用轮询 + 软件消抖，不占中断。
+
+**关于 B5 / PA3 —— 它不是按键**
+
+CubeMX 里 `PA3` 的标签是 `B5`，很容易误以为是"Button 5"。实际上：
+- `PA3.Mode=RGB565`、`PA3.Signal=LTDC_B5`
+- 它是 **LTDC 的蓝色 B5 数据线**，标签 B5 指的是颜色位（Blue bit 5）
+
+**所以本板只有 B1 一个用户按键。**
+
+**引脚配置速查**
+
+| 引脚 | Mode | Pull | 初值 |
+|---|---|---|---|
+| PG13 (LD3) | `GPIO_MODE_OUTPUT_PP` | NOPULL | RESET（低=亮，所以上电亮一下） |
+| PG14 (LD4) | `GPIO_MODE_OUTPUT_PP` | NOPULL | RESET |
+| PA0 (B1) | CubeMX: `EVT_RISING`<br>**BSP 覆盖为: `INPUT`** | CubeMX: NOPULL<br>**BSP 覆盖为: PULLUP** | — |
+
 ---
 
 ## 4. 官方固件包里的资源

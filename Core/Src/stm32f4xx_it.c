@@ -22,6 +22,7 @@
 #include "stm32f4xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "bsp_key.h"     /* BSP_KEY_B1_PIN —— EXTI0 中断里要用 */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -163,6 +164,18 @@ void DebugMon_Handler(void)
 /******************************************************************************/
 
 /**
+  * @brief This function handles EXTI line0 interrupt.
+  */
+void EXTI0_IRQHandler(void)
+{
+  /* USER CODE BEGIN EXTI0_IRQn 0 */
+  /* USER CODE END EXTI0_IRQn 0 */
+  HAL_GPIO_EXTI_IRQHandler(B1_Pin);
+  /* USER CODE BEGIN EXTI0_IRQn 1 */
+  /* USER CODE END EXTI0_IRQn 1 */
+}
+
+/**
   * @brief This function handles TIM6 global interrupt, DAC1 and DAC2 underrun error interrupts.
   */
 void TIM6_DAC_IRQHandler(void)
@@ -219,5 +232,31 @@ void DMA2D_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
+
+/* ============================================================================
+ *  EXTI0 中断处理已由 CubeMX 生成（见上方 EXTI0_IRQHandler）
+ * ============================================================================
+ *
+ *  ℹ️ 历史记录：CubeMX 没勾 EXTI0 之前，这里曾手写过一个 EXTI0_IRQHandler
+ *     作为权宜之计。现在 `.ioc` 里 `NVIC.EXTI0_IRQn` 已勾选，
+ *     CubeMX 生成了标准版本：
+ *
+ *         void EXTI0_IRQHandler(void)
+ *         {
+ *           HAL_GPIO_EXTI_IRQHandler(B1_Pin);   ← 清标志 + 调回调
+ *         }
+ *
+ *     功能与手写版一致（都走 HAL_GPIO_EXTI_Callback → BSP_KEY_EXTI_Handler），
+ *     所以手写版已删除。**不要再在这里重复定义**，否则链接报
+ *     "multiple definition of EXTI0_IRQHandler"。
+ *
+ *  按键的完整中断链路：
+ *     EXTI 硬件边沿
+ *       → EXTI0_IRQHandler            (本文件，CubeMX 生成)
+ *         → HAL_GPIO_EXTI_IRQHandler  (HAL，清 EXTI 挂起位)
+ *           → HAL_GPIO_EXTI_Callback  (bsp_key.c 里的强符号)
+ *             → BSP_KEY_EXTI_Handler  (bsp_key.c，记时刻/关中断/置标志)
+ *
+ * ------------------------------------------------------------------------- */
 
 /* USER CODE END 1 */

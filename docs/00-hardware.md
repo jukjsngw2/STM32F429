@@ -168,22 +168,215 @@ GPIO 输出高  →  两端等电位      →  灭
 BSP 层已把这件事封装掉：调用 `BSP_LED_Set(BSP_LED_GREEN, BSP_LED_ON)`
 内部会翻译成低电平，上层不用关心。
 
-**PA0 的两个坑（实测确认）**
+**PA0 的两个坑（✅ 2026-11-01 已在 CubeMX 里根治）**
 
-1. **CubeMX 把它配成了 `GPIO_MODE_EVT_RISING`（事件模式）**
+1. **CubeMX 曾把它配成 `GPIO_MODE_EVT_RISING`（EXTI 事件模式）**
    这种模式只用于 EXTI 事件触发，**不把引脚状态同步到 IDR**。
    直接 `HAL_GPIO_ReadPin` 永远返回 0，按键怎么按都读不到。
 
-   已确认 `.ioc` 的 NVIC 段里**没有使能 `EXTI0_IRQn`**，所以 PA0 实际没被任何功能占用，
-   可以安全重配。`BSP_KEY_Init()` 里用 `HAL_GPIO_Init` 改成 `GPIO_MODE_INPUT + GPIO_PULLUP`。
+   根因在 `.ioc` 里：`PA0/WKUP.Signal=GPXTI0`。而 PA0 是**锁定**的
+   （`.Locked=true`），在 CubeMX 界面里改不动 —— 必须点引脚后先
+   `Reset_State`，再重新选 `GPIO_Input`。
 
-2. **板上没有外部上拉电阻**（`.ioc` 里是 `GPIO_NOPULL`）
-   不配上拉引脚浮空，读值随机跳变，表现为"按键自己乱触发"。必须开内部上拉。
+2. **板上没有外部上拉电阻**（原 `.ioc` 是 `GPIO_NOPULL`）
+   不配上拉引脚浮空，读值随机跳变。已改为 `GPIO_PULLUP`。
 
-> ⚠️ 如果以后在 CubeMX 里主动给 PA0 配了 EXTI0 中断，要回来重新评估这个重配是否冲突。
-> 当前不需要，因为 `BSP_KEY_GetEvent()` 用轮询 + 软件消抖，不占中断。
+**修改后的 `.ioc` 应该是这样**：
 
-**关于 B5 / PA3 —— 它不是按键**
+```
+PA0/WKUP.GPIOParameters=GPIO_PuPd,GPIO_Label
+PA0/WKUP.GPIO_Label=B1 [Blue PushButton]
+PA0/WKUP.GPIO_PuPd=GPIO_PULLUP
+PA0/WKUP.Locked=true
+PA0/WKUP.Signal=GPIO_Input          ← 关键：不再是 GPXTI0
+```
+
+`gpio.c` 生成结果：
+
+```c
+GPIO_InitStruct.Pin  = B1_Pin;
+GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+GPIO_InitStruct.Pull = GPIO_PULLUP;
+HAL_GPIO_Init(B1_GPIO_Port, &GPIO_InitStruct);
+```
+
+> ⚠️ **重要教训：不要在 BSP 层偷偷 `HAL_GPIO_Init` 覆盖 CubeMX 的配置。**
+> 一开始我在 `BSP_KEY_Init()` 里运行期改成 `INPUT+PULLUP`，看起来很聪明，
+> 实际掩盖了 `.ioc` 里的真实错误 —— 寄存器改对了，但问题依然存在，
+> 反而让人误判成"硬件坏了"。正确做法永远是**在 CubeMX 里改对**，
+> BSP 层只做校验（`key_check_pin_config()` 现在只读 MODER/PUPDR 并报警）。
+
+**PA0 的另外两个坑（2026-11-01 实测踩出来，症状是"按键完全没反应"）**
+
+3. **状态机不能拿上电时的电平当初始稳定状态**
+
+   第一版 `BSP_KEY_Init()` 里写的是 `stable_state = 当前电平`。上电日志打出
+   `KEY init: ... now PRESSED`，之后按键就再也不响应了。
+
+   原因：PA0 是 **WKUP 引脚**，刚切换成 `INPUT + PULLUP` 的头几个周期，引脚内部
+   RC 还没充到高电平，读到的是残留的 0。于是 `stable_state` 被初始化成「已按下」，
+   而状态机只在 `raw != stable_state` 时才产生事件 —— 用户必须先松手再按才能出 PRESS。
+
+   处理：`stable_state` 一律初始化为 0（未按下），并在配置生效后先等 **2ms**
+   让上拉建立，再读原始电平。
+
+**PA0 的真实寄存器值（健康状态参考）**
+
+用探针读到的正确值：
+
+| 寄存器 | 值 | 含义 |
+|---|---|---|
+| `MODER` PA0 bit[1:0] | `00` | 输入模式 ✅ |
+| `PUPDR` PA0 bit[1:0] | `01` | 内部上拉 ✅ |
+| `IDR` PA0 bit0 静止 | `1` | 未按下 = 高 ✅ |
+| `IDR` PA0 bit0 按住 | `0` | 按下 = 低 |
+
+实测静态快照：`MODER=2AAA6280  PUPDR=24010001  IDR=0000E731`
+
+4. **极性假设错误时不会报错，只是"没反应"**
+
+   本驱动假设「按下 = 接地 = 低电平」。如果板上实际是 active-high，或者有外部下拉
+   压过内部上拉，那么静止时就读到低电平，症状和坑 3 完全一样，代码上看不出来。
+
+   处理：`BSP_KEY_Init()` 末尾做**极性自检** —— 静止时若读到「按下」，返回
+   `BSP_ERR_ID` 并打印 `PA0 reads LOW at rest -> polarity/pull-up problem`。
+   宁可启动时明说，也不要让人对着没反应的按键猜。
+
+   按键初始化失败**不阻塞启动**（不像 LED），只禁用按键功能，保证心跳和串口诊断仍可用。
+
+**⚠️ 必须在 CubeMX 里开启 EXTI0 中断（否则一按就死机）**
+
+驱动的最终方案是 **EXTI 中断 + 时间戳消抖 + 环形队列**。这要求：
+
+> `System Core → NVIC → 勾选 **EXTI line0 interrupt**，优先级设为 **6***
+
+为什么是 6：FreeRTOS 的 `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY`
+默认是 5（数值越大优先级越低）。EXTI 中断优先级**必须 ≥ 5**，
+否则将来在中断里调用 `xxxFromISR` 系列函数会触发断言。
+这里取 6：比 SysTick/PendSV（15）高，比 LTDC/DMA2D（5）低，合理。
+
+**没勾会怎样**：按键一按，CPU 跳到 `startup_stm32f429xx.s` 里的
+`Default_Handler`（死循环），**整块板子卡死**，且没有任何提示。
+
+**🔴 最隐蔽的坑：`App_Main()` 必须在 `osKernelStart()` 之前调用**
+
+这是本项目排查时间最长的一个问题，症状是「按键完全没反应，但编译、烧录、串口全都正常」。
+
+**现象**
+
+- 编译链接通过，串口能打出完整的启动日志
+- LED 不闪，按键不响应
+- 串口停在 `[APP] entering main loop` 之后再无输出
+
+**原因**
+
+```
+osKernelStart() 启动
+    ↓
+FreeRTOS 接管 SysTick，开始按优先级调度
+    ↓
+App_Main() 是忙等待主循环（B0 阶段还没建任务），不让出 CPU
+    ↓
+空闲任务得不到执行 → FreeRTOS tick 处理被拖死
+    ↓
+HAL_GetTick() 冻住不变
+    ↓
+按键消抖靠 tick 算 20ms 窗口 → 窗口永远不满
+    ↓
+按键完全没反应
+```
+
+关键点：本工程 HAL 时基用 **TIM6**（`stm32f4xx_hal_timebase_tim.c`），
+`osKernelStart()` 之前 tick 由 TIM6 中断正常推进；
+一旦调度器接管，这个推进就依赖 FreeRTOS 的 tick，而忙等待把它饿死了。
+
+**正确顺序**
+
+```c
+MX_FREERTOS_Init();     /* 只创建对象，不启动调度，tick 仍由 TIM6 推进 */
+...
+if (App_Init() != APP_OK) { Error_Handler(); }
+(void)App_Main();       /* ← 在这里，while(1) 永不返回 */
+osKernelStart();        /* 永远到不了 */
+```
+
+注意 `MX_FREERTOS_Init()` 在 `App_Main()` 之前**没问题** ——
+它只创建队列/任务对象，不启动调度器。
+
+**怎么防它再犯**
+
+代码里加了两道防线：
+
+1. **运行期自检** —— `App_Main()` 开头调 `app_check_tick_alive()`，
+   自旋等 tick 变化，200000 次还没变就判定冻住，立刻串口打印：
+
+   ```
+   [APP] FATAL: HAL_GetTick() is frozen!
+   [APP] Cause: App_Main() must be called BEFORE osKernelStart().
+   ```
+
+   同时两灯快闪（注意用的是纯空转循环，**不能用 HAL_Delay** —— tick 冻住时它会永久死等）。
+
+2. **注释契约** —— `app_main.h` 里 `App_Main()` 的说明写了完整的因果链，
+   以及 B0.4 之后为什么会变（改成任务后 `osDelay()` 会让出 CPU，约束消失）。
+
+**为什么改成中断驱动而不是继续轮询**
+
+前两版都是"主循环每 10ms 轮询一次"，反复出问题，而且有个致命弱点：
+**主循环一旦卡住，按键就彻底失灵** —— 可这时候恰恰最需要按键来救场。
+
+| | 轮询版 | 中断版（本版） |
+|---|---|---|
+| 响应是否依赖主循环 | **是** | 否 |
+| 主循环卡死时 | 按键失灵 | 仍能产生事件 |
+| CPU 占用 | 持续轮询 | 边沿触发，零开销 |
+| 消抖 | 靠调用频率 | 20ms 窗口，精确 |
+
+**消抖怎么做的**
+
+不用 `HAL_Delay`，也不用占 TIM。中断里只做三件事然后立刻返回：
+
+```c
+ctx->pending_tick = HAL_GetTick();      /* ① 记录边沿时刻 */
+ctx->pending      = 1U;                  /* ② 置待确认标志 */
+HAL_NVIC_DisableIRQ(EXTI0_IRQn);         /* ③ 关掉自己，屏蔽后续抖动 */
+```
+
+关中断这招是关键：20ms 内无论怎么抖都不会再进中断，**等于用"关闭中断"
+代替了"延时等待"，CPU 一秒都不浪费**。20ms 后由 `BSP_KEY_GetEvent()`
+读一次稳定电平确认，然后重新 `EnableIRQ`。
+
+**事件队列是纯 C 环形数组，不是 FreeRTOS Queue**
+
+因为 `App_Main()` 跑在 `osKernelStart()` 之前，调度器还没启动，
+此时调 `xQueueSendFromISR` 行为未定义。环形数组没这个约束，
+裸机和 RTOS 下都能跑。B0.4 迁移到真正的任务后可以换
+`osMessageQueue`，接口不用变。
+
+队列深度 8。溢出时丢**新**事件（保留已有配对），并累加
+`BSP_KEY_GetOverflowCount()` 供诊断。
+
+**排查工具：`App/Src/app_keyprobe.c`**
+
+临时探针，每 100ms 打印一次 PA0 的真实寄存器状态：
+
+```
+[PROBE] count  raw    HALread  PUPDR0   ODR0
+[PROBE] 1      1      SET      1        0
+[PROBE] 2      0      RESET    1        0    <== CHANGED
+```
+
+判定方法：**按住 B1 时 `raw` 必须从 1 变 0**。
+- 按住/松开 `raw` 都不变 → 硬件问题（极性、焊接、或按的不是 B1）
+- 按住时翻转 → 硬件没问题
+
+> 💡 这个探针的价值在于**绕开整个驱动栈直接读 IDR**。
+> 之前就是靠它证明"寄存器全对但电平不跳"，从而定位到主循环根本没跑，
+> 而不是在按键代码里瞎猜。诊断外设问题时，先做探针再改逻辑。
+
+确认无误后请删除 `app_keyprobe.c/.h`，并摘掉 `CMakeLists.txt` 里对应的那行。
+
+关于 B5 / PA3 —— 它不是按键
 
 CubeMX 里 `PA3` 的标签是 `B5`，很容易误以为是"Button 5"。实际上：
 - `PA3.Mode=RGB565`、`PA3.Signal=LTDC_B5`
@@ -197,7 +390,7 @@ CubeMX 里 `PA3` 的标签是 `B5`，很容易误以为是"Button 5"。实际上
 |---|---|---|---|
 | PG13 (LD3) | `GPIO_MODE_OUTPUT_PP` | NOPULL | RESET（低=亮，所以上电亮一下） |
 | PG14 (LD4) | `GPIO_MODE_OUTPUT_PP` | NOPULL | RESET |
-| PA0 (B1) | CubeMX: `EVT_RISING`<br>**BSP 覆盖为: `INPUT`** | CubeMX: NOPULL<br>**BSP 覆盖为: PULLUP** | — |
+| PA0 (B1) | **CubeMX: `GPIO_Input`** | **CubeMX: `PULLUP`** | — （静止必须是高） |
 
 ---
 

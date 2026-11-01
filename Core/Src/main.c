@@ -114,20 +114,26 @@ int main(void)
    * 返回值检查是刻意的：初始化失败就别往下走，停在错误里比带病运行好排查。 */
   if (App_Init() != APP_OK)
   {
-    /* 初始化失败：停在这里等调试器，同时 LED 常亮作为视觉信号 */
+    /* 初始化失败：停在这里等调试器，同时绿灯常亮作为视觉信号 */
     Error_Handler();
   }
+
+  /* ---- 应用层主循环 ----
+   * ⚠️⚠️⚠️ 必须在 osKernelStart() **之前**调用！原因见 app_main.h 里的详细说明：
+   *
+   *    osKernelStart() 会接管 SysTick，此后 HAL_GetTick() 依赖 FreeRTOS 的
+   *    tick 递增。但 App_Main() 是**忙等待主循环**，它不让出 CPU，
+   *    导致空闲任务、tick 处理都得不到执行 → HAL_GetTick() 冻住不变
+   *    → 按键消抖永远等不到 20ms → 表现为"按键完全没反应"。
+   *
+   * App_Main() 内部是 while(1)，正常情况下永远不会返回。 */
+  (void)App_Main();
 
   /* USER CODE END 2 */
 
   /* Call init function for freertos objects (in cmsis_os2.c) */
   MX_FREERTOS_Init();
 
-  /* ---- 应用层主入口 ----
-   * ⚠️ 当前 B0.3 骨架版：App_Main() 内部是 while(1) 心跳循环，不会返回。
-   *    所以 osKernelStart() 暂时到不了 —— 这是预期行为，先验证链路。
-   *    B0.4 会改成"创建任务后 return"，让调度器接管。 */
-  (void)App_Main();
 
   /* Start scheduler */
   osKernelStart();
@@ -136,6 +142,26 @@ int main(void)
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+  /* ==========================================================================
+   *  ⚠️ 这里**不要**再调 App_Main()
+   * ==========================================================================
+   *
+   *  历史：这个调用点被删过两次
+   *    1. 写在 MX_FREERTOS_Init() 与 osKernelStart() 之间（USER CODE 段外）
+   *       → CubeMX 重新生成时删掉
+   *    2. 用自定义段名 USER CODE BEGIN RTOS_MAIN_INVOKE 包住
+   *       → **依然被删**。CubeMX 只认它模板里预置的标准段名，
+   *         手写的新段名它不认识，当成普通代码清理。
+   *
+   *  但更重要的是**功能原因**：即使这段代码能保留，放在这里也是错的。
+   *  osKernelStart() 之后 HAL_GetTick() 依赖 FreeRTOS tick，
+   *  而 App_Main() 是忙等待不让出 CPU → tick 冻住 → 按键消抖失效。
+   *  正确位置是上面的 USER CODE 2（osKernelStart() 之前）。
+   *
+   *  安全的标准段名（CubeMX 模板预置）：USER CODE BEGIN 0/1/2/3/4/5、
+   *  WHILE、Init、SysInit、Error_Handler_Debug、CallBack 0/1 等。
+   * ======================================================================== */
+
   while (1)
   {
     /* USER CODE END WHILE */
@@ -224,9 +250,22 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+  /* ⚠️ 注意：这里不能调 printf！
+   * 下面的 __disable_irq() 会关掉所有中断，而 printf 走 HAL_UART_Transmit
+   * 是**阻塞轮询**发送（不依赖中断），理论上还能发出去。但此刻系统状态
+   * 已经不可信，且 Error_Handler 可能在中断上下文里被调用。
+   * 所以改成"用 LED 报错"，不依赖串口：
+   *   两个灯快闪（100ms）表示进了 Error_Handler。 */
   __disable_irq();
-  while (1)
+
+  for (;;)
   {
+    /* 红灯亮、绿灯灭 → 交换，这是 Error_Handler 的专属信号，
+     * 和正常心跳（只有绿灯慢闪）明显不同，肉眼可分辨。 */
+    HAL_GPIO_WritePin(GPIOG, GPIO_PIN_13 | GPIO_PIN_14, GPIO_PIN_RESET);
+    for (volatile uint32_t i = 0U; i < 400000U; i++) { __NOP(); }
+    HAL_GPIO_WritePin(GPIOG, GPIO_PIN_13 | GPIO_PIN_14, GPIO_PIN_SET);
+    for (volatile uint32_t i = 0U; i < 400000U; i++) { __NOP(); }
   }
   /* USER CODE END Error_Handler_Debug */
 }

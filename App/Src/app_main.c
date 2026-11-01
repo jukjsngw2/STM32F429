@@ -64,20 +64,25 @@ typedef struct
 /**
   * @brief BSP 初始化顺序表
   * @note  顺序有依赖，不能随意调换：
-  *          - LED / KEY 只依赖 GPIO，最先
+  *          - LED 只依赖 GPIO，最先（后面所有模块失败都要靠它报信）
+  *          - **SDRAM 必须排在 KEY 之前**：SDRAM 上电序列要等 100ms，
+  *            用 HAL_Delay / 空转实现。KEY 初始化里有 xQueueCreateStatic()，
+  *            那是 FreeRTOS API —— 调用之后中断会被故意关闭直到首个任务运行，
+  *            此时任何依赖 tick 的延时都会永久死等。
   *          - SDRAM 必须在 LCD 之前（帧缓冲放在 SDRAM 里）
   *
   *        fatal 语义：
   *          - LED 失败 → 致命。灯是最基本的反馈，坏了后面什么都看不到
+  *          - SDRAM 失败 → 致命。帧缓冲没地方放，LCD 也用不了
   *          - KEY 失败 → 非致命。按键只是交互输入，坏了不该让板子停住
-  *          - SDRAM/LCD/GYRO 当前是占位实现（返回 ERR_NOT_INIT），
-  *            所以暂设为非致命；等 B0.3/B0.6 实现后逐个改回 1
+  *          - LCD / GYRO 当前是占位实现（返回 ERR_NOT_INIT），暂设为非致命；
+  *            等实现后逐个改回 1
   */
 static const AppBspInitItem_t s_bsp_init_table[] =
 {
     { "LED  ", BSP_LED_Init,   1U },
+    { "SDRAM", BSP_SDRAM_Init, 1U },
     { "KEY  ", BSP_KEY_Init,   0U },
-    { "SDRAM", BSP_SDRAM_Init, 0U },
     { "LCD  ", BSP_LCD_Init,   0U },
     { "GYRO ", BSP_Gyro_Init,  0U },
 };
@@ -86,6 +91,17 @@ static const AppBspInitItem_t s_bsp_init_table[] =
 
 /** @brief 开机自检里两灯同亮的时长（ms）。改它只影响观感，不影响逻辑 */
 #define APP_SELFTEST_MS     200U
+
+/**
+  * @brief 是否在上电时跑 SDRAM 全片自测
+  * @note  1 = 跑（约 1~3 秒，会覆盖全部 8MB 内容）
+  *        0 = 不跑
+  *
+  *        B0.3 已在实物上验证通过（data/addr/pattern 三项全 OK），
+  *        故默认关闭，免得每次上电多等两三秒。
+  *        怀疑 SDRAM 出问题时临时改回 1 复检一次即可。
+  */
+#define APP_SDRAM_SELFTEST  0
 
 /**
   * @brief 故障闪灯的半周期空转次数。168MHz 下约 100~200ms
@@ -223,6 +239,26 @@ App_Status_t App_Init(void)
     {
         return APP_ERR_BSP;
     }
+
+    /* ---- SDRAM 全片自测（默认关闭，见 APP_SDRAM_SELFTEST）----
+     * 已在实物上验证通过，日常启动不跑；怀疑硬件时把宏改回 1 复检。
+     *
+     * 注意：自测会覆盖全部 8MB 内容，所以只能在 LCD/LVGL 使用 SDRAM
+     *       **之前**跑。将来 LCD 上线后若把这个宏打开，必须确保它仍排在
+     *       BSP_LCD_Init 之前，否则会把帧缓冲内容冲掉。
+     *
+     * 放在 BSP 初始化之后：SDRAM 必须先跑完上电序列（BSP_SDRAM_Init）
+     * 才能读写，否则会触发 BusFault。
+     *
+     * 不判致命：自测失败只是硬件有问题，板子还能跑（灯和按键都正常），
+     * 串口日志里能看出是哪一项失败、错在哪个地址，比直接停机好排查。 */
+#if APP_SDRAM_SELFTEST
+    {
+        BSP_SDRAM_TestResult_t sdram_ret;
+
+        (void)BSP_SDRAM_SelfTest(&sdram_ret);
+    }
+#endif
 
     printf("[APP] ---- init done ----\r\n");
 

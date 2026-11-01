@@ -119,12 +119,53 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
 )
 
 
+# =============================================================================
+#  【用户区 4】链接选项
+# =============================================================================
+#
+#  ★ 下面这行开启 printf 的浮点格式化（%f / %e / %g）。
+#
+#  【为什么需要显式开】
+#    cmake/gcc-arm-none-eabi.cmake 里链接了 --specs=nano.specs，
+#    也就是用 newlib-nano —— ARM 为嵌入式裁剪的 C 库。为了省 flash，
+#    它把 printf 的浮点格式化**整个删掉了**，%f 会输出空字符串。
+#    （在 STM32CubeIDE 里对应 Project Properties → MCU Settings →
+#      "Use float with printf from newlib-nano" 这个勾；换到 CMake
+#      工具链后没有这个界面了，只能手动加参数。）
+#
+#  【两个开关缺一不可】
+#    -u _printf_float  链接器强制拉入浮点版 printf。
+#                      不加 → %f 永远是空的。
+#    链接 m            浮点版 printf 内部要调 libm 的 __ieee754_* 系列。
+#                      不加 → 链接报 undefined reference to __ieee754_dtoa_r
+#
+#  【代价】
+#    FLASH +7~10 KB（当前 63.6KB → 约 71~74KB，占 2MB 的 3.5%，可忽略）
+#    RAM   +约 200 B（浮点转十进制的工作缓冲区）
+#    速度  %f 比 %d 慢一个数量级，但日志每秒一条，感知不到。
+#          F429 有 FPU 且已开 -mfloat-abi=hard，慢的只是数制转换，不是运算。
+#
+#  ★ 这个文件 CubeMX 不会重生成（它只管 cmake/stm32cubemx/、Core/、Drivers/），
+#    所以放在这里改一次就永久有效。
+#
+#  ★ target_link_options 必须写在 add_executable() 之后才生效。
+#    本文件 add_executable 在第 35 行，位置没问题。
+#
+target_link_options(${CMAKE_PROJECT_NAME} PRIVATE
+    -u _printf_float
+)
+
+
 # Remove wrong libob.a library dependency when using cpp files
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 
 # Add linked libraries
 target_link_libraries(${CMAKE_PROJECT_NAME}
     stm32cubemx
+
+    # libm：上面 -u _printf_float 拉进来的浮点 printf 依赖它
+    # ★ 写 m，不要写 -lm。CMake 会自己加 -l，写成 -lm 会变成 -l-lm
+    m
 
     # Add user defined libraries
 )

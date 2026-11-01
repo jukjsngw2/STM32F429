@@ -58,8 +58,12 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 #    如果哪天把工程挪进 projects/ 子目录，这里要改成 ../../BSP/...
 #
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    # ---- App：应用层（业务逻辑）----
+    # ---- App：应用层 ----
+    # app_main.c        初始化编排 + 启动前自检 + 故障停机灯效
+    # app_tasks.c       RTOS 任务划分、任务体、按键动作
+    # app_retarget.c    printf → VCP 重定向
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_main.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_tasks.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_retarget.c
 
     # ---- BSP 板级：绑本板引脚的部分 ----

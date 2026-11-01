@@ -25,7 +25,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "app_tasks.h"          /* App_TasksCreate()：创建 App 层任务 */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -45,7 +45,9 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
-
+/* ⚠️ AppKeyTaskHandle / AppHeartTaskHandle 定义在 App/Src/app_tasks.c 里。
+ *    本文件只保留 CubeMX 生成的 defaultTaskHandle 一行 ——
+ *    因为我们不使用 CubeMX 的任务表（见下方 RTOS_THREADS 段的说明）。 */
 /* USER CODE END Variables */
 osThreadId defaultTaskHandle;
 
@@ -148,11 +150,17 @@ void MX_FREERTOS_Init(void) {
 
   /* Create the thread(s) */
   /* definition and creation of defaultTask */
-  osThreadDef(defaultTask, StartDefaultTask, osPriorityNormal, 0, 4096);
+  osThreadDef(defaultTask, StartDefaultTask, osPriorityNormal, 0, 256);
   defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
-  /* add threads, ... */
+
+  (void)App_TasksCreate();
+
+  if (App_Main() != APP_OK)
+  {
+    Error_Handler();
+  }
   /* USER CODE END RTOS_THREADS */
 
 }
@@ -172,7 +180,7 @@ void StartDefaultTask(void const * argument)
   /* Infinite loop */
   for(;;)
   {
-    osDelay(1);
+    osDelay(1000);
   }
   /* USER CODE END StartDefaultTask */
 }

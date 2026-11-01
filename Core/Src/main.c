@@ -111,29 +111,20 @@ int main(void)
    * 此时外设（GPIO/FMC/SPI5/LTDC/UART）都已就绪，但 FreeRTOS 调度器还没启动。
    * 所以这里**不能**用 osDelay / osMessageQueue 之类的 RTOS API。
    *
+   * ⚠️ BSP_KEY_Init() 内部会 xQueueCreate —— 队列创建**不需要**调度器，
+   *    所以放在这里安全。但绝不能在这里调 xQueueReceive/阻塞类 API。
+   *
    * 返回值检查是刻意的：初始化失败就别往下走，停在错误里比带病运行好排查。 */
   if (App_Init() != APP_OK)
   {
-    /* 初始化失败：停在这里等调试器，同时绿灯常亮作为视觉信号 */
+    /* 初始化失败：停在这里等调试器，同时两灯交替闪作为视觉信号 */
     Error_Handler();
   }
-
-  /* ---- 应用层主循环 ----
-   * ⚠️⚠️⚠️ 必须在 osKernelStart() **之前**调用！原因见 app_main.h 里的详细说明：
-   *
-   *    osKernelStart() 会接管 SysTick，此后 HAL_GetTick() 依赖 FreeRTOS 的
-   *    tick 递增。但 App_Main() 是**忙等待主循环**，它不让出 CPU，
-   *    导致空闲任务、tick 处理都得不到执行 → HAL_GetTick() 冻住不变
-   *    → 按键消抖永远等不到 20ms → 表现为"按键完全没反应"。
-   *
-   * App_Main() 内部是 while(1)，正常情况下永远不会返回。 */
-  (void)App_Main();
 
   /* USER CODE END 2 */
 
   /* Call init function for freertos objects (in cmsis_os2.c) */
   MX_FREERTOS_Init();
-
 
   /* Start scheduler */
   osKernelStart();
@@ -142,31 +133,12 @@ int main(void)
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  /* ==========================================================================
-   *  ⚠️ 这里**不要**再调 App_Main()
-   * ==========================================================================
-   *
-   *  历史：这个调用点被删过两次
-   *    1. 写在 MX_FREERTOS_Init() 与 osKernelStart() 之间（USER CODE 段外）
-   *       → CubeMX 重新生成时删掉
-   *    2. 用自定义段名 USER CODE BEGIN RTOS_MAIN_INVOKE 包住
-   *       → **依然被删**。CubeMX 只认它模板里预置的标准段名，
-   *         手写的新段名它不认识，当成普通代码清理。
-   *
-   *  但更重要的是**功能原因**：即使这段代码能保留，放在这里也是错的。
-   *  osKernelStart() 之后 HAL_GetTick() 依赖 FreeRTOS tick，
-   *  而 App_Main() 是忙等待不让出 CPU → tick 冻住 → 按键消抖失效。
-   *  正确位置是上面的 USER CODE 2（osKernelStart() 之前）。
-   *
-   *  安全的标准段名（CubeMX 模板预置）：USER CODE BEGIN 0/1/2/3/4/5、
-   *  WHILE、Init、SysInit、Error_Handler_Debug、CallBack 0/1 等。
-   * ======================================================================== */
-
   while (1)
   {
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    Error_Handler();
   }
   /* USER CODE END 3 */
 }

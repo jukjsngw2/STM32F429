@@ -1,33 +1,32 @@
 /**
   ******************************************************************************
   * @file    app_main.c
-  * @brief   应用层实现（B0.2：LED + 按键，非阻塞主循环）。
+  * @brief   应用层总入口：BSP 初始化编排 + RTOS 任务启动。
   ******************************************************************************
   *
-  * 【本阶段的验证目标】
-  *   在 B0.1 骨架之上，加两个"看得见"和"摸得到"的东西，
-  *   用来验证 BSP 抽象是否可用、GPIO 配置是否正确、中断链路是否通。
+  * 【B0.5 任务归属 —— 本文件不再创建任务】
   *
-  *   - 绿灯 LD3（PG13）：500ms 心跳 —— 证明主循环在跑
-  *   - 红灯 LD4（PG14）：按 B1 切换 —— 证明输入中断 + 输出都通
-  *   - 串口：每次按键打印一行 —— 证明交互链路完整
+  *   任务的定义（名字/优先级/栈/分配方式）→ STM32F429.ioc 的 FREERTOS.TasksNN
+  *   任务的创建                            → Core/Src/freertos.c 的
+  *                                           `USER CODE BEGIN RTOS_THREADS`
+  *                                           （调用 App_TasksCreate）
+  *   任务的函数体                          → App/Src/app_tasks.c
   *
-  * 【三个设计决策及理由】
+  *   本文件里 `App_Main()` 只检查任务句柄。
+  *   然后返回，交给 main.c 继续 osKernelStart()。
   *
-  *  ① 按键用"切换"而不是"按住亮、松开灭"
-  *     按住亮太容易被误解：LED 不亮时分不清是"按键没读到"还是"LED 坏了"。
-  *     切换式每次按都有明确状态翻转，配合串口打印能立刻定位是输入还是输出问题。
+  * 【本文件的职责边界 —— 只做"编排"，不做"业务"】
   *
-  *  ② 主循环用 tick 差值比较，不用 HAL_Delay
-  *     HAL_Delay(500) 会卡住整个循环 500ms，期间按键完全无响应。
-  *     改成"记录上次时刻，到了才做事"后，每轮循环只花几微秒，
-  *     按键响应不受闪灯周期影响。这是嵌入式主循环的标准写法。
+  *   ✓ 按顺序初始化各 BSP 模块并记录结果
+  *   ✓ 启动前自检（时基 / 任务句柄）+ 故障停机灯效
+  *   ✗ 不写"按下按键要翻哪个灯"      → app_tasks.c 的 app_key_on_press()
+  *   ✗ 不写"任务怎么划分、优先级多少" → app_tasks.c + .ioc
   *
-  *  ③ ⚠️ 本函数必须在 osKernelStart() 之前调用
-  *     这是本项目排查时间最长的一个坑，详见 app_main.h 里 App_Main() 的说明。
-  *     简要说：忙等待不让出 CPU，FreeRTOS 接管 SysTick 后 tick 会被饿死，
-  *     导致 HAL_GetTick() 冻住，所有基于 tick 的超时全部失效。
-  *     App_Main() 开头有 app_check_tick_alive() 做自检，冻住会直接报错。
+  * 【灯效约定 —— 肉眼可分辨】
+  *   仅绿灯慢闪 500ms    正常运行（心跳）
+  *   两灯同亮 200ms 后灭  上电自检（只出现一次）
+  *   两灯同步快闪         故障停机（app_halt_blink）
+  *   红绿交替闪           Error_Handler（main.c）
   *
   * @attention 本文件属于 App 层，CubeMX 不会重新生成它。
   *
@@ -35,259 +34,217 @@
   */
 
 /* Includes ------------------------------------------------------------------*/
-#include <stdio.h>      /* printf —— 必须显式包含，HAL 头文件里不带它 */
+#include <stdio.h>
 #include "app_main.h"
-#include "main.h"       /* CubeMX 生成的引脚宏（LED 等）都在这里 */
-#include "usart.h"      /* VCP 串口：printf 重定向在 App/Src/app_retarget.c */
+#include "app_tasks.h"
+#include "main.h"       /* CubeMX 生成的引脚宏 */
 #include "bsp_common.h" /* BSP_Status_t / BSP_StatusToStr */
-#include "bsp_led.h"    /* BSP_LED_* */
-#include "bsp_key.h"    /* BSP_KEY_* */
+#include "bsp_led.h"
+#include "bsp_key.h"
 #include "bsp_sdram.h"
 #include "bsp_lcd.h"
 #include "bsp_gyro.h"
 
+/* Private types -------------------------------------------------------------*/
 
-/* Private define ------------------------------------------------------------*/
+/**
+  * @brief  一个 BSP 初始化项的描述
+  * @note   用表驱动代替五段重复的"调用 + 打印 + 判错"，
+  *         新增模块只需往表里加一行，不用复制代码块。
+  */
+typedef struct
+{
+    const char   *name;                 /**< 日志里显示的名字 */
+    BSP_Status_t (*init)(void);         /**< 初始化函数 */
+    uint8_t       fatal;                /**< 1 = 失败即中止启动；0 = 只警告 */
+} AppBspInitItem_t;
 
 /* Private variables ---------------------------------------------------------*/
 
-/** @brief 按键按下累计次数，用于串口打印和"每次按下都变"的验证 */
-static uint32_t s_key_press_count = 0U;
-
-/* Private function prototypes -----------------------------------------------*/
-
 /**
-  * @brief  自检：确认 HAL_GetTick() 真的在走
-  * @retval 1 = tick 正常推进，0 = tick 冻住了
-  * @note   ⚠️ 这个检查是为了抓 2026-11-01 踩到的那个坑：
-  *         `App_Main()` 被放在 `osKernelStart()` 之后调用，
-  *         结果 FreeRTOS 接管 SysTick、忙等待又不让出 CPU，
-  *         `HAL_GetTick()` 冻住 → 按键消抖永远等不到 20ms → 按键完全没反应。
+  * @brief BSP 初始化顺序表
+  * @note  顺序有依赖，不能随意调换：
+  *          - LED / KEY 只依赖 GPIO，最先
+  *          - SDRAM 必须在 LCD 之前（帧缓冲放在 SDRAM 里）
   *
-  *         加了这道自检后，一旦再发生，串口会直接骂出来：
-  *           "[APP] FATAL: HAL_GetTick() is frozen!"
-  *         不用再靠猜。
+  *        fatal 语义：
+  *          - LED 失败 → 致命。灯是最基本的反馈，坏了后面什么都看不到
+  *          - KEY 失败 → 非致命。按键只是交互输入，坏了不该让板子停住
+  *          - SDRAM/LCD/GYRO 当前是占位实现（返回 ERR_NOT_INIT），
+  *            所以暂设为非致命；等 B0.3/B0.6 实现后逐个改回 1
   */
-static uint8_t app_check_tick_alive(void)
+static const AppBspInitItem_t s_bsp_init_table[] =
 {
-    uint32_t t0 = HAL_GetTick();
-    uint32_t spin = 0U;
+    { "LED  ", BSP_LED_Init,   1U },
+    { "KEY  ", BSP_KEY_Init,   0U },
+    { "SDRAM", BSP_SDRAM_Init, 0U },
+    { "LCD  ", BSP_LCD_Init,   0U },
+    { "GYRO ", BSP_Gyro_Init,  0U },
+};
 
-    /* 自旋等 tick 变化。TIM6 时基是 1ms，正常情况下几十个循环就能越过。
-     *
-     * 上限 200000 次：在 168MHz 下约 2~5ms（每次循环几条指令）。
-     * 这个值要 > 1ms 才可能跨过时基边界，又不能太大 ——
-     * 太大了在 tick 真冻住时要空转很久才报错，看起来像"卡住不动"。
-     *
-     * ⚠️ 不要设成几百万。之前设 2000000 会空转约 50ms，
-     *    虽然能报错，但启动明显变慢，容易误以为卡死。 */
-    while (HAL_GetTick() == t0)
-    {
-        spin++;
-        if (spin > 200000U)
-        {
-            return 0U;      /* tick 冻住 */
-        }
-    }
+#define APP_BSP_INIT_COUNT  (sizeof(s_bsp_init_table) / sizeof(s_bsp_init_table[0]))
 
-    return 1U;
-}
+/** @brief 开机自检里两灯同亮的时长（ms）。改它只影响观感，不影响逻辑 */
+#define APP_SELFTEST_MS     200U
 
 /**
-  * @brief  处理按键事件（从队列里取，取干净为止）
-  * @note   新驱动是**中断驱动**的，不需要"每 10ms 扫一次"。
-  *         但主循环还是得有人来把队列搬走，否则队列满了会丢事件。
-  *         所以这个函数仍然周期性调用，只是节奏可以很松 ——
-  *         调得慢只会让事件排队，不会漏（前提是队列够大）。
-  *
-  *         用 while 把队列一次取空，避免事件积压导致响应延迟。
+  * @brief 故障闪灯的半周期空转次数。168MHz 下约 100~200ms
+  * @note  用空转而非 HAL_Delay：本函数存在的场景就是"时基已经不可信"，
+  *        再依赖 tick 会永久死等，连灯都闪不出来。
+  *        volatile 必须有，否则编译器会把空循环优化掉。
   */
-static void app_key_poll(void)
-{
-    BSP_KEY_Event_t ev;
+#define APP_HALT_SPIN       500000U
 
-    while ((ev = BSP_KEY_GetEvent(BSP_KEY_B1)) != BSP_KEY_EVENT_NONE)
-    {
-        if (ev == BSP_KEY_EVENT_PRESS)
-        {
-            s_key_press_count++;
-
-            /* 红灯翻转：每次按下改变一次状态，视觉反馈最明确 */
-            (void)BSP_LED_Toggle(BSP_LED_RED);
-
-            printf("[APP] B1 pressed  (#%lu)  -> red LED %s\r\n",
-                   (unsigned long)s_key_press_count,
-                   (BSP_LED_Get(BSP_LED_RED) == BSP_LED_ON) ? "ON" : "OFF");
-        }
-        else if (ev == BSP_KEY_EVENT_RELEASE)
-        {
-            printf("[APP] B1 released\r\n");
-        }
-    }
-}
-
-/* Exported functions --------------------------------------------------------*/
+/* Private functions ---------------------------------------------------------*/
 
 /**
-  * @brief  应用层初始化
-  * @retval APP_OK
-  * @note   BSP 初始化顺序有依赖：LED/KEY 只依赖 GPIO，可以先来；
-  *         SDRAM 必须在 LCD 之前（帧存在 SDRAM 里）。
+  * @brief  打印版本与外设时钟，烧录后能从串口确认跑的是哪一版
   */
-App_Status_t App_Init(void)
+static void app_print_banner(void)
 {
-    BSP_Status_t bsp_ret = BSP_OK;
-
-    /* ---- 版本打印：烧录后能从串口确认跑的是哪一版 ---- */
-    printf("\r\n[APP] STM32F429 B0.2 (LED+KEY) v%d.%d.%d\r\n",
+    printf("\r\n[APP] STM32F429 B0.6 (static tasks) v%d.%d.%d\r\n",
            APP_VERSION_MAJOR, APP_VERSION_MINOR, APP_VERSION_PATCH);
     printf("[APP] SYSCLK = %lu Hz, HCLK = %lu Hz, PCLK2 = %lu Hz\r\n",
            (unsigned long)HAL_RCC_GetSysClockFreq(),
            (unsigned long)HAL_RCC_GetHCLKFreq(),
            (unsigned long)HAL_RCC_GetPCLK2Freq());
+}
+
+/**
+  * @brief  按表依次初始化 BSP 模块
+  * @retval APP_OK / APP_ERR_BSP（遇到 fatal 项失败）
+  */
+static App_Status_t app_bsp_init_all(void)
+{
+    uint32_t i;
 
     printf("\r\n[APP] ---- BSP init ----\r\n");
 
-    /* ---- LED：已完整实现，失败要当作真错误 ---- */
-    bsp_ret = BSP_LED_Init();
-    printf("[APP] LED   : %s\r\n", BSP_StatusToStr(bsp_ret));
-    if (bsp_ret != BSP_OK)
+    for (i = 0U; i < APP_BSP_INIT_COUNT; i++)
+    {
+        const AppBspInitItem_t *item = &s_bsp_init_table[i];
+        BSP_Status_t ret = item->init();
+
+        printf("[APP] %s : %s\r\n", item->name, BSP_StatusToStr(ret));
+
+        if ((ret != BSP_OK) && (item->fatal != 0U))
+        {
+            printf("[APP] %s : !! fatal, aborting init\r\n", item->name);
+            return APP_ERR_BSP;
+        }
+    }
+
+    return APP_OK;
+}
+
+/**
+  * @brief  开机自检：两灯同亮 200ms 再灭，同时验证 HAL 时基在走
+  * @note   这一项同时验证两件事：
+  *           ① 灯亮不亮    —— 看不见说明 LED 硬件或极性有问题
+  *           ② tick 走不走 —— HAL_Delay 能返回，就证明 TIM6 在递增
+  *
+  *         ⚠️⚠️ **本函数必须在任何 FreeRTOS API 之前调用**。
+  *            原因见 App_Init() 里的说明：调过 FreeRTOS API 之后中断会被
+  *            故意关掉，直到第一个任务跑起来，此时 HAL_Delay 会永久死等。
+  *
+  *         这里用 HAL_Delay 而不是 osDelay：调度器还没启动，osDelay 会死等。
+  */
+static uint8_t app_led_selftest(void)
+{
+    uint32_t t0;
+    uint32_t elapsed;
+
+    printf("[APP] LED self-test: both on 200ms\r\n");
+
+    (void)BSP_LED_SetAll(1U);
+
+    t0 = HAL_GetTick();
+    HAL_Delay(APP_SELFTEST_MS);
+    elapsed = HAL_GetTick() - t0;
+
+    (void)BSP_LED_SetAll(0U);
+
+    printf("[APP] LED self-test done, elapsed = %lu ms\r\n",
+           (unsigned long)elapsed);
+
+    return (elapsed >= APP_SELFTEST_MS) ? 1U : 0U;
+}
+
+/**
+  * @brief  故障停机：两灯同步快闪，永不返回
+  * @note   ⚠️ 不依赖 tick / 中断 / 串口 —— 时基死了、中断全关了也能跑。
+  *         这是它和普通闪灯的唯一区别，别顺手改成 HAL_Delay。
+  *
+  *         ⚠️ 只能用在调度器启动之前：死循环不让出 CPU，
+  *            调度器起来后再调会饿死所有任务。
+  */
+static void app_halt_blink(void)
+{
+    for (;;)
+    {
+        (void)BSP_LED_SetAll(1U);
+        for (volatile uint32_t i = 0U; i < APP_HALT_SPIN; i++) { __NOP(); }
+
+        (void)BSP_LED_SetAll(0U);
+        for (volatile uint32_t i = 0U; i < APP_HALT_SPIN; i++) { __NOP(); }
+    }
+}
+
+/* Exported functions --------------------------------------------------------*/
+
+App_Status_t App_Init(void)
+{
+    app_print_banner();
+
+    /* ======================================================================
+     *  ⚠️⚠️ 时基检查必须放在 BSP 初始化**之前**
+     * ======================================================================
+     *
+     *  FreeRTOS 的规则（官方 FAQ「中断启用标志设置不正确」）：
+     *  **任何 FreeRTOS API 一旦在调度器启动前被调用，中断就会被故意关掉，
+     *    直到第一个任务开始执行才恢复。**
+     *
+     *  本工程里 BSP_KEY_Init() 内部要 xQueueCreateStatic() —— 那是 FreeRTOS API。
+     *  所以它之后 HAL_Delay() 会永久死等（uwTick 冻住）。
+     *
+     *  两条纪律：
+     *    ① 所有需要 HAL_Delay 的动作，必须排在第一次 FreeRTOS API 之前
+     *    ② 第一次 FreeRTOS API 之后、osKernelStart() 之前，**一个字都不要多写**
+     *
+     *  这也是 app_led_selftest() 放在这里的唯一理由 —— 不只是"顺手先点个灯"。
+     * ====================================================================== */
+    if (app_led_selftest() == 0U)
+    {
+        printf("[APP] FATAL: HAL tick did not advance during self-test!\r\n");
+        app_halt_blink();           /* 两灯同步快闪，永不返回 */
+    }
+
+    if (app_bsp_init_all() != APP_OK)
     {
         return APP_ERR_BSP;
     }
 
-    /* ---- 按键 ----
-     * 注意：按键初始化失败**不再**当作致命错误。
-     * 理由：按键只是交互输入，坏了不该让整个板子停在 Error_Handler 里，
-     * 否则连"心脏还在跳"的诊断信息都看不到。改成打印警告后继续跑，
-     * 后面 BSP_KEY_GetEvent() 会一直返回 NONE，行为退化但不崩。 */
-    bsp_ret = BSP_KEY_Init();
-    printf("[APP] KEY   : %s\r\n", BSP_StatusToStr(bsp_ret));
-    if (bsp_ret != BSP_OK)
-    {
-        printf("[APP] KEY   : !! key disabled, see [BSP] log above\r\n");
-    }
-
-    /* ---- 以下三个仍为占位，只打印不当作失败 ----
-     * 等 B0.3/B0.6 实现后，把判断加上。 */
-    bsp_ret = BSP_SDRAM_Init();
-    printf("[APP] SDRAM : %s\r\n", BSP_StatusToStr(bsp_ret));
-
-    bsp_ret = BSP_LCD_Init();
-    printf("[APP] LCD   : %s\r\n", BSP_StatusToStr(bsp_ret));
-
-    bsp_ret = BSP_Gyro_Init();
-    printf("[APP] GYRO  : %s\r\n", BSP_StatusToStr(bsp_ret));
-
-    printf("[APP] ---- init done ----\r\n\r\n");
-
-    /* ---- 开机自检：两个灯各亮 200ms 再灭 ----
-     * 这一步的意义：如果闪灯看不见，说明 LED 硬件或极性有问题，
-     * 不用等到主循环里去猜。 */
-    printf("[APP] LED self-test: both on 200ms\r\n");
-    (void)BSP_LED_SetAll(1U);
-    HAL_Delay(200U);
-    (void)BSP_LED_SetAll(0U);
+    printf("[APP] ---- init done ----\r\n");
 
     printf("[APP] ready. green=heartbeat, red=toggle by B1\r\n\r\n");
 
     return APP_OK;
 }
 
-/**
-  * @brief  应用层主入口（B0.2 非阻塞主循环）
-  * @retval APP_OK —— 目前不会返回
-  */
 App_Status_t App_Main(void)
 {
-    uint32_t last_led_tick = 0U;
-    uint32_t last_key_tick = 0U;
-    uint32_t last_alive_tick = 0U;
-    uint32_t now;
-    uint32_t loop_count = 0U;
-    uint8_t  green_state = 0U;
+    printf("[APP] startup self-check\r\n");
 
-    printf("[APP] entering main loop\r\n");
-
-    /* ---- 第一件事：确认 HAL_GetTick() 活着 ----
-     * 这一行是关键防御。如果 App_Main() 被误放到 osKernelStart() 之后，
-     * 这里会立刻发现 tick 冻住并报错，而不是让人对着"按键没反应"瞎猜半天。 */
-    if (app_check_tick_alive() == 0U)
+    /* ⚠️ 到这里已经调过 FreeRTOS API（任务创建），中断处于关闭状态。
+     *    **本函数及之后到 osKernelStart() 之间，禁止任何 HAL_Delay。** */
+    if (App_StartTasks() != APP_OK)
     {
-        printf("\r\n[APP] FATAL: HAL_GetTick() is frozen!\r\n");
-        printf("[APP] Cause: App_Main() must be called BEFORE osKernelStart().\r\n");
-        printf("[APP] FreeRTOS took over SysTick and the busy-wait loop never yields,\r\n");
-        printf("[APP] so uwTick never increments -> all timeouts are broken.\r\n");
-        printf("[APP] Fix: move (void)App_Main(); into USER CODE 2 in main.c,\r\n");
-        printf("[APP]      i.e. before osKernelStart().\r\n\r\n");
-
-        /* ⚠️ 这里**不能用** HAL_Delay —— tick 已经冻住了，HAL_Delay 会永久死等。
-         *    用纯空转循环做延时，只依赖 CPU 主频，不依赖任何中断。 */
-        for (;;)
-        {
-            (void)BSP_LED_SetAll(1U);
-            for (volatile uint32_t i = 0U; i < 500000U; i++) { __NOP(); }
-            (void)BSP_LED_SetAll(0U);
-            for (volatile uint32_t i = 0U; i < 500000U; i++) { __NOP(); }
-        }
+        return APP_ERR_INIT;
     }
 
-    for (;;)
-    {
-        now = HAL_GetTick();
-        loop_count++;
-
-        /* ---- 按键事件搬运：每 10ms 一次 ----
-         * 注意：按键本身是**中断驱动**的，20ms 消抖也在驱动内部完成。
-         * 这里调用的目的只是"把队列里的事件搬出来处理"，不是"检测按键"。
-         * 所以即使这里调得慢（比如改成 50ms），按键也不会失灵，
-         * 只是事件会在队列里多待一会儿。 */
-        if ((now - last_key_tick) >= APP_KEY_SCAN_MS)
-        {
-            last_key_tick = now;
-            app_key_poll();
-        }
-
-        /* ---- 绿灯心跳：每 500ms 翻转一次 ----
-         * 500ms 翻转 = 1Hz 闪烁（亮 500ms 灭 500ms）。
-         * 想改成 2Hz 就改成 250。 */
-        if ((now - last_led_tick) >= APP_HEARTBEAT_MS)
-        {
-            last_led_tick = now;
-            green_state = (green_state != 0U) ? 0U : 1U;
-            (void)BSP_LED_Set(BSP_LED_GREEN,
-                              (green_state != 0U) ? BSP_LED_ON : BSP_LED_OFF);
-        }
-
-        /* ---- 幸存者自检：每 10 秒打一次心跳行 ----
-         * 目的不是监控，是给"长时间运行后是否还活着"留个痕迹。
-         * 如果串口每 10 秒还有这行，说明主循环和 tick 都健康。 */
-        if ((now - last_alive_tick) >= APP_ALIVE_LOG_MS)
-        {
-            last_alive_tick = now;
-            printf("[APP] alive: tick=%lu, loops=%lu\r\n",
-                   (unsigned long)now, (unsigned long)loop_count);
-        }
-
-        /* ---- 循环体到此结束 ----
-         * 下一轮立刻重跑，两轮之间只有几个指令的时间。
-         * 没有任何 HAL_Delay，所以按键响应不受闪灯周期影响。
-         *
-         * ⚠️ 注意：这是**忙等待**（busy polling），CPU 一直满载。
-         *    对 B0 无所谓，但接电池设备会很耗电。
-         *
-         *    ⚠️⚠️ 也正因为是忙等待，这段代码**必须在 osKernelStart() 之前**运行。
-         *       一旦 FreeRTOS 开始调度，忙等待不让出 CPU 会把 tick 拖死。
-         *       详见 app_main.h 里 App_Main() 的说明。
-         *
-         *    B0.4 改成真正的 FreeRTOS 任务后，这里换成：
-         *        osDelay(pdMS_TO_TICKS(5));
-         *    届时让出 CPU，tick 由内核维护，就不再有这个约束。 */
-    }
+    printf("[APP] App_Main returned, handing over to scheduler\r\n\r\n");
 
     return APP_OK;
 }
-
-/* Private functions ---------------------------------------------------------*/
 
 /************************ (C) COPYRIGHT *****END OF FILE****/

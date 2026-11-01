@@ -107,15 +107,6 @@ BSP_Status_t BSP_LED_Toggle(BSP_LED_Id_t id);
   */
 BSP_Status_t BSP_LED_SetAll(uint8_t on);
 
-/**
-  * @brief  查询 LED 当前是否亮着（语义状态，已换算 active-low）
-  * @param  id  LED 编号
-  * @retval BSP_LED_ON / BSP_LED_OFF
-  * @note   读的是输出寄存器的值，不是引脚实测电平。
-  *         想知道引脚真实电平，直接读 GPIO 的 ODR 位（这里不用）。
-  */
-BSP_LED_State_t BSP_LED_Get(BSP_LED_Id_t id);
-
 #ifdef __cplusplus
 }
 #endif

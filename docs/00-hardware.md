@@ -151,52 +151,56 @@ F429 SRAM 只有 256 KB，还要放栈、堆、RTOS TCB、LVGL 对象树
 |---|---|---|---|---|
 | **LD3** | **PG13** | 绿色 LED | `LD3 [Green Led]` | **低电平点亮** |
 | **LD4** | **PG14** | 红色 LED | `LD4 [Red Led]` | **低电平点亮** |
-| **B1** | **PA0** | 蓝色按钮 | `B1 [Blue PushButton]` | **低电平按下** |
+| **B1** | **PA0** | 蓝色按钮 | `B1 [Blue PushButton]` | **高电平按下** |
 
-**LED 为什么是低电平点亮**
-
-板上 LED 阳极接 3.3V，阴极串限流电阻接 GPIO。所以：
+**B1 的电路（2026-11-01 按板载原理图核实）**
 
 ```
-GPIO 输出低  →  LED 两端有压差  →  亮
-GPIO 输出高  →  两端等电位      →  灭
+VDD ──[R25 100]──┬── B1 ──┬────── PA0
+                 │        │
+              [C11 100nF] │
+                 │     [R22 220K]
+                 │        │
+                GND      GND
 ```
 
-这跟"高电平点亮"的常见教程相反。**上电时如果 LED 常亮，恰恰证明它是 active-low** ——
-因为 CubeMX 生成的 `gpio.c` 里初值是 `GPIO_PIN_RESET`（输出低）。
+| 状态 | PA0 | 原因 |
+|---|---|---|
+| 未按下 | **低** | B1 断开，被 R22(220K) 下拉到 GND |
+| 按下 | **高 ≈ 3.298V** | VDD 经 R25 接入，220K 与 100Ω 分压 |
 
-BSP 层已把这件事封装掉：调用 `BSP_LED_Set(BSP_LED_GREEN, BSP_LED_ON)`
-内部会翻译成低电平，上层不用关心。
+**三个直接推论：**
 
-**PA0 的两个坑（✅ 2026-11-01 已在 CubeMX 里根治）**
+1. **`.ioc` 必须是 `GPIO_NOPULL`** —— 板上已有硬件下拉，再配内部上拉会与 220K 分压，
+   把"未按下"的电平抬起来，可能误判为按下。
+   > ⚠️ 早期文档写"板上没有外部上拉，所以配 PULLUP"，**已被原理图推翻**。
+2. **EXTI 必须用上升沿**（`GPIO_MODE_IT_RISING`）—— 按下是 0→1。
+3. **`BSP_KEY_LEVEL_PRESSED` = `GPIO_PIN_SET`** —— 驱动侧极性常量。
 
-1. **CubeMX 曾把它配成 `GPIO_MODE_EVT_RISING`（EXTI 事件模式）**
-   这种模式只用于 EXTI 事件触发，**不把引脚状态同步到 IDR**。
-   直接 `HAL_GPIO_ReadPin` 永远返回 0，按键怎么按都读不到。
+**PA0 的一个坑：`GPIO_MODE_EVT_RISING`（事件模式）**
 
-   根因在 `.ioc` 里：`PA0/WKUP.Signal=GPXTI0`。而 PA0 是**锁定**的
-   （`.Locked=true`），在 CubeMX 界面里改不动 —— 必须点引脚后先
-   `Reset_State`，再重新选 `GPIO_Input`。
+这种模式只用于 EXTI 事件触发，**不把引脚状态同步到 IDR**，
+`HAL_GPIO_ReadPin` 永远返回 0。必须用 `GPIO_MODE_IT_RISING`（中断模式）。
 
-2. **板上没有外部上拉电阻**（原 `.ioc` 是 `GPIO_NOPULL`）
-   不配上拉引脚浮空，读值随机跳变。已改为 `GPIO_PULLUP`。
+PA0 在 CubeMX 里是**锁定**的（`.Locked=true`），改之前要先 `Reset_State`。
 
 **修改后的 `.ioc` 应该是这样**：
 
 ```
-PA0/WKUP.GPIOParameters=GPIO_PuPd,GPIO_Label
+PA0/WKUP.GPIOParameters=GPIO_PuPd,GPIO_Label,GPIO_ModeDefaultEXTI
 PA0/WKUP.GPIO_Label=B1 [Blue PushButton]
-PA0/WKUP.GPIO_PuPd=GPIO_PULLUP
+PA0/WKUP.GPIO_ModeDefaultEXTI=GPIO_MODE_IT_RISING
+PA0/WKUP.GPIO_PuPd=GPIO_NOPULL
 PA0/WKUP.Locked=true
-PA0/WKUP.Signal=GPIO_Input          ← 关键：不再是 GPXTI0
+PA0/WKUP.Signal=GPXTI0
 ```
 
 `gpio.c` 生成结果：
 
 ```c
 GPIO_InitStruct.Pin  = B1_Pin;
-GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-GPIO_InitStruct.Pull = GPIO_PULLUP;
+GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+GPIO_InitStruct.Pull = GPIO_NOPULL;
 HAL_GPIO_Init(B1_GPIO_Port, &GPIO_InitStruct);
 ```
 
@@ -204,45 +208,37 @@ HAL_GPIO_Init(B1_GPIO_Port, &GPIO_InitStruct);
 > 一开始我在 `BSP_KEY_Init()` 里运行期改成 `INPUT+PULLUP`，看起来很聪明，
 > 实际掩盖了 `.ioc` 里的真实错误 —— 寄存器改对了，但问题依然存在，
 > 反而让人误判成"硬件坏了"。正确做法永远是**在 CubeMX 里改对**，
-> BSP 层只做校验（`key_check_pin_config()` 现在只读 MODER/PUPDR 并报警）。
+> BSP 层只做校验（`key_check_cubemx_config()` 只读 MODER/PUPDR 并报警）。
 
-**PA0 的另外两个坑（2026-11-01 实测踩出来，症状是"按键完全没反应"）**
+**PA0 的另一个坑：`stable_state` 不能拿上电电平当初始值**
 
-3. **状态机不能拿上电时的电平当初始稳定状态**
+第一版 `BSP_KEY_Init()` 写的是 `stable_state = 当前电平`。上电日志打出
+`KEY init: ... now PRESSED`，之后按键就再也不响应了。
 
-   第一版 `BSP_KEY_Init()` 里写的是 `stable_state = 当前电平`。上电日志打出
-   `KEY init: ... now PRESSED`，之后按键就再也不响应了。
+原因：上电瞬间引脚电平还没稳定，读到的可能是残留值。于是 `stable_state`
+被初始化成「已按下」，而状态机只在 `raw != stable_state` 时才产生事件 ——
+必须先松手再按才能出 PRESS。
 
-   原因：PA0 是 **WKUP 引脚**，刚切换成 `INPUT + PULLUP` 的头几个周期，引脚内部
-   RC 还没充到高电平，读到的是残留的 0。于是 `stable_state` 被初始化成「已按下」，
-   而状态机只在 `raw != stable_state` 时才产生事件 —— 用户必须先松手再按才能出 PRESS。
-
-   处理：`stable_state` 一律初始化为 0（未按下），并在配置生效后先等 **2ms**
-   让上拉建立，再读原始电平。
+处理：`stable_state` 一律初始化为 0（未按下）。
 
 **PA0 的真实寄存器值（健康状态参考）**
-
-用探针读到的正确值：
 
 | 寄存器 | 值 | 含义 |
 |---|---|---|
 | `MODER` PA0 bit[1:0] | `00` | 输入模式 ✅ |
-| `PUPDR` PA0 bit[1:0] | `01` | 内部上拉 ✅ |
-| `IDR` PA0 bit0 静止 | `1` | 未按下 = 高 ✅ |
-| `IDR` PA0 bit0 按住 | `0` | 按下 = 低 |
+| `PUPDR` PA0 bit[1:0] | `00` | **无内部上下拉**（靠外部 220K）✅ |
+| `EXTI->RTSR` bit0 | `1` | **上升沿**触发 ✅ |
+| `IDR` PA0 bit0 静止 | `0` | 未按下 = **低** ✅ |
+| `IDR` PA0 bit0 按住 | `1` | 按下 = **高** |
 
-实测静态快照：`MODER=2AAA6280  PUPDR=24010001  IDR=0000E731`
+**极性写反时的症状**
 
-4. **极性假设错误时不会报错，只是"没反应"**
+代码里若把 `BSP_KEY_LEVEL_PRESSED` 写成 `GPIO_PIN_RESET`（低电平按下），
+上电第一次 `key_settle_if_due()` 就会把静止电平（低）判成"按下"，
+产生一个假的 PRESS，之后按真键时读到的还是高——判成 RELEASE。
+表现为**按一次翻两次灯、日志顺序颠倒**，而不是"完全没反应"。
 
-   本驱动假设「按下 = 接地 = 低电平」。如果板上实际是 active-high，或者有外部下拉
-   压过内部上拉，那么静止时就读到低电平，症状和坑 3 完全一样，代码上看不出来。
-
-   处理：`BSP_KEY_Init()` 末尾做**极性自检** —— 静止时若读到「按下」，返回
-   `BSP_ERR_ID` 并打印 `PA0 reads LOW at rest -> polarity/pull-up problem`。
-   宁可启动时明说，也不要让人对着没反应的按键猜。
-
-   按键初始化失败**不阻塞启动**（不像 LED），只禁用按键功能，保证心跳和串口诊断仍可用。
+驱动里 `BSP_KEY_LEVEL_PRESSED` 是唯一需要和硬件对齐的地方，改板子只改这一处。
 
 **⚠️ 必须在 CubeMX 里开启 EXTI0 中断（否则一按就死机）**
 
@@ -270,33 +266,40 @@ HAL_GPIO_Init(B1_GPIO_Port, &GPIO_InitStruct);
 
 **原因**
 
+> ⚠️ **2026-11-02 按源码校正**：上一版文档写的是「FreeRTOS 接管 SysTick →
+> HAL_GetTick() 冻住」，**这个说法是错的**。本工程 HAL 时基是独立的 TIM6，
+> 与 SysTick 无关，`uwTick` 其实一直在正常递增。真实原因见下面这条链。
+
 ```
 osKernelStart() 启动
     ↓
-FreeRTOS 接管 SysTick，开始按优先级调度
+SysTick 开始以 1kHz 触发，xTaskIncrementTick() 正常执行
     ↓
-App_Main() 是忙等待主循环（B0 阶段还没建任务），不让出 CPU
+App_Main() 是忙等待主循环（B0 阶段还没建任务），
+它的 while(1) 从不进入阻塞态 → 永远处于 Running
     ↓
-空闲任务得不到执行 → FreeRTOS tick 处理被拖死
+调度器只能反复在「主循环 ↔ 空闲任务」之间空转
     ↓
-HAL_GetTick() 冻住不变
+osDelay() / vTaskDelay() / 事件阻塞 全部失效
+（只有会阻塞的任务才真正让出 CPU 时间片）
     ↓
-按键消抖靠 tick 算 20ms 窗口 → 窗口永远不满
-    ↓
-按键完全没反应
+主循环里所有"等一等再做"的逻辑全部失效 → 按键无响应、LED 不闪
 ```
 
-关键点：本工程 HAL 时基用 **TIM6**（`stm32f4xx_hal_timebase_tim.c`），
-`osKernelStart()` 之前 tick 由 TIM6 中断正常推进；
-一旦调度器接管，这个推进就依赖 FreeRTOS 的 tick，而忙等待把它饿死了。
+关键点：**HAL 时基 TIM6 和 FreeRTOS tick 用的 SysTick 是两个独立定时器**
+（下面 3.7 节专门讲）。所以：
+
+- `HAL_GetTick()` / `HAL_Delay()` 在本工程里**是可用的**，
+  即使调度器在跑、即使主循环在忙等；
+- 坏掉的不是 tick，是**调度**。
 
 **正确顺序**
 
 ```c
-MX_FREERTOS_Init();     /* 只创建对象，不启动调度，tick 仍由 TIM6 推进 */
+MX_FREERTOS_Init();     /* 只创建对象，不启动调度 */
 ...
 if (App_Init() != APP_OK) { Error_Handler(); }
-(void)App_Main();       /* ← 在这里，while(1) 永不返回 */
+(void)App_Main();       /* ← 在这里，调度器没起来，等价于裸机 main */
 osKernelStart();        /* 永远到不了 */
 ```
 
@@ -305,20 +308,20 @@ osKernelStart();        /* 永远到不了 */
 
 **怎么防它再犯**
 
-代码里加了两道防线：
+1. **位置钉死** —— `(void)App_Main();` 写在 main.c 的 `USER CODE 2` 段里
+   （CubeMX 保证不被删），`USER CODE BEGIN WHILE` 段留注释禁止重复调用。
+   这是真正的防线。
 
-1. **运行期自检** —— `App_Main()` 开头调 `app_check_tick_alive()`，
-   自旋等 tick 变化，200000 次还没变就判定冻住，立刻串口打印：
+2. **TIM6 硬故障兜底** —— `App_Main()` 开头调 `app_check_tick_alive()`，
+   自旋等 tick 变化，200000 次还没变就判 TIM6 挂了，立刻串口打印：
 
    ```
    [APP] FATAL: HAL_GetTick() is frozen!
-   [APP] Cause: App_Main() must be called BEFORE osKernelStart().
    ```
 
-   同时两灯快闪（注意用的是纯空转循环，**不能用 HAL_Delay** —— tick 冻住时它会永久死等）。
-
-2. **注释契约** —— `app_main.h` 里 `App_Main()` 的说明写了完整的因果链，
-   以及 B0.4 之后为什么会变（改成任务后 `osDelay()` 会让出 CPU，约束消失）。
+   ⚠️ 说明清楚的边界：**它抓不到上面那个调用顺序错误**
+   （因为那个错误下 uwTick 确实在涨，自检会通过）。它只兜底
+   "`HAL_InitTick()` 失败 / TIM6 中断没使能 / 时基被误关"这类硬故障。
 
 **为什么改成中断驱动而不是继续轮询**
 
@@ -356,9 +359,10 @@ HAL_NVIC_DisableIRQ(EXTI0_IRQn);         /* ③ 关掉自己，屏蔽后续抖�
 队列深度 8。溢出时丢**新**事件（保留已有配对），并累加
 `BSP_KEY_GetOverflowCount()` 供诊断。
 
-**排查工具：`App/Src/app_keyprobe.c`**
+**排查工具（历史记录，已删除）**
 
-临时探针，每 100ms 打印一次 PA0 的真实寄存器状态：
+排查期间写过临时探针 `App/Src/app_keyprobe.c`，每 100ms 打印一次 PA0 的
+`MODER / PUPDR / IDR` 三个寄存器：
 
 ```
 [PROBE] count  raw    HALread  PUPDR0   ODR0
@@ -372,9 +376,76 @@ HAL_NVIC_DisableIRQ(EXTI0_IRQn);         /* ③ 关掉自己，屏蔽后续抖�
 
 > 💡 这个探针的价值在于**绕开整个驱动栈直接读 IDR**。
 > 之前就是靠它证明"寄存器全对但电平不跳"，从而定位到主循环根本没跑，
-> 而不是在按键代码里瞎猜。诊断外设问题时，先做探针再改逻辑。
+> 而不是在按键代码里瞎猜。**诊断外设问题的通用方法：先做探针，再改逻辑。**
 
-确认无误后请删除 `app_keyprobe.c/.h`，并摘掉 `CMakeLists.txt` 里对应的那行。
+确认无误后已删除 `app_keyprobe.c/.h` 及 `CMakeLists.txt` 里对应那行。
+
+---
+
+### 3.7 HAL 时基（TIM6）与 FreeRTOS tick（SysTick）的关系
+
+这一节是为一个具体的误判补的。之前我曾断言「FreeRTOS 接管 SysTick 后
+`HAL_GetTick()` 会冻住」，这是**错的**，用户当场质疑并指出是两个不同的定时器。
+按源码核实后，正确结论如下。
+
+**两个定时器完全独立**
+
+| | HAL 时基 | FreeRTOS tick |
+|---|---|---|
+| 定时器 | **TIM6** | **SysTick** |
+| 中断函数 | `TIM6_DAC_IRQHandler` → `HAL_TIM_IRQHandler(&htim6)` → `HAL_TIM_PeriodElapsedCallback()` → `HAL_IncTick()` | `SysTick_Handler`（`#define xPortSysTickHandler SysTick_Handler`） |
+| 累加的变量 | `uwTick`（HAL 全局） | `xTickCount`（RTOS 内部） |
+| 优先级 | 15（`TICK_INT_PRIORITY`，`stm32f4xx_hal_conf.h:151`） | 15（`configKERNEL_INTERRUPT_PRIORITY`） |
+| 谁维护 | 一直由 HAL 自己维护，**不因 RTOS 启动而改变** | 调度器启动后由 `port.c` 维护 |
+
+**所以 `HAL_Delay()` 在 RTOS 下能用吗？—— 能。**
+
+`HAL_Delay` 的实现（`stm32f4xx_hal.c:390`）是纯忙等待：
+
+```c
+__weak void HAL_Delay(uint32_t Delay)
+{
+  uint32_t tickstart = HAL_GetTick();
+  uint32_t wait = Delay;
+  if (wait < HAL_MAX_DELAY) { wait += (uint32_t)(uwTickFreq); }
+  while((HAL_GetTick() - tickstart) < wait) { }   /* 不调任何 RTOS API */
+}
+```
+
+它不碰 RTOS 的任何对象，`uwTick` 由 TIM6 独立推进，所以：
+
+- 调度器启动后 `HAL_Delay(100)` **仍然会等满 100ms 然后返回**，不会挂死；
+- 但它**不会让出 CPU** —— 这 100ms 里低优先级任务拿不到时间片。
+  在任务里应该用 `osDelay()` 而不是 `HAL_Delay()`。
+
+**这正是 ST 官方推荐的配置。** ST 社区的说法是：默认 HAL 用 SysTick 做时基，
+FreeRTOS 也会占用 SysTick，所以用 RTOS 时必须把 HAL 时基换到别的定时器上
+（本工程在 CubeMX 里选了 TIM6，见 `stm32f4xx_hal_timebase_tim.c`）。
+换完之后两者井水不犯河水。
+
+**本版本 `HAL_GetTick()` 没有优先级断言**
+
+已 grep 确认（`stm32f4xx_hal.c:323`）就是 `return uwTick;`。
+只有较新的 HAL（G0/G4/L4 等）才有 `uwTickPrio` 检查并触发 `assert_failed`。
+所以在本工程里从任意优先级的中断里调 `HAL_GetTick()` 都不会报错
+—— 虽然这也意味着它不会帮你抓错误用法。
+
+**`configUSE_TICKLESS_IDLE` 未定义（= 0）**
+
+所以 FreeRTOS**不会**进入 tickless 停机，SysTick 始终 1kHz 触发。
+（本工程没开 tickless；哪天要开低功耗，注意 HAL 时基也得同步处理。）
+
+**那当初到底坏在哪**
+
+坏在**调度**，不在 tick：
+
+- `App_Main()` 的 `while(1)` 从不阻塞 → 永远是最高优先级的 Running 任务
+- 调度器只能在「忙碌任务 ↔ 空闲任务」之间空转
+- `osDelay()` / `vTaskDelay()` / 等待信号量事件组**全部失效**
+- 所以「等 20ms 再确认按键」这类逻辑永远走不到
+
+一句话记：**HAL_Delay 的问题是"不让出 CPU"，不是"不能用"；
+在 RTOS 任务里用 `osDelay()`，在启动阶段（调度器之前）用 `HAL_Delay()`。**
 
 关于 B5 / PA3 —— 它不是按键
 
@@ -390,7 +461,7 @@ CubeMX 里 `PA3` 的标签是 `B5`，很容易误以为是"Button 5"。实际上
 |---|---|---|---|
 | PG13 (LD3) | `GPIO_MODE_OUTPUT_PP` | NOPULL | RESET（低=亮，所以上电亮一下） |
 | PG14 (LD4) | `GPIO_MODE_OUTPUT_PP` | NOPULL | RESET |
-| PA0 (B1) | **CubeMX: `GPIO_Input`** | **CubeMX: `PULLUP`** | — （静止必须是高） |
+| PA0 (B1) | `GPIO_MODE_IT_RISING` | **`NOPULL`**（板上已有 R22 220K 下拉） | — （静止为低，按下为高） |
 
 ---
 

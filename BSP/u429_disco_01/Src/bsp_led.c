@@ -42,11 +42,11 @@ static uint16_t led_pin_of(BSP_LED_Id_t id)
   * @retval BSP_OK
   * @note   引脚的"输出模式"已由 CubeMX 的 MX_GPIO_Init() 配好，
   *         这里只把两个灯都置为熄灭，保证上电状态确定。
+  *         直接复用 BSP_LED_SetAll —— 电平翻译只在一处，不重复写第二遍。
   */
 BSP_Status_t BSP_LED_Init(void)
 {
-    /* active-low：熄灭 = 输出高电平 */
-    HAL_GPIO_WritePin(BSP_LED_PORT, BSP_LED_MASK, BSP_LED_LEVEL_OFF);
+    (void)BSP_LED_SetAll(0U);
 
     BSP_LOG("LED init: LD3(PG13) green, LD4(PG14) red, active-low");
     return BSP_OK;
@@ -95,24 +95,6 @@ BSP_Status_t BSP_LED_SetAll(uint8_t on)
     HAL_GPIO_WritePin(BSP_LED_PORT, BSP_LED_MASK,
                       (on != 0U) ? BSP_LED_LEVEL_ON : BSP_LED_LEVEL_OFF);
     return BSP_OK;
-}
-
-/**
-  * @brief  查询 LED 是否亮着
-  */
-BSP_LED_State_t BSP_LED_Get(BSP_LED_Id_t id)
-{
-    uint16_t pin = led_pin_of(id);
-
-    if (pin == 0U)
-    {
-        return BSP_LED_OFF;
-    }
-
-    /* 读 ODR：返回 SET 说明输出高电平 = 灭（active-low 再翻一次） */
-    GPIO_PinState level = HAL_GPIO_ReadPin(BSP_LED_PORT, pin);
-
-    return (level == BSP_LED_LEVEL_ON) ? BSP_LED_ON : BSP_LED_OFF;
 }
 
 /************************ (C) COPYRIGHT *****END OF FILE****/

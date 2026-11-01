@@ -139,6 +139,13 @@ standard names. */
 
 /* USER CODE BEGIN Defines */
 /* Section where parameter definitions can be added (for instance, to override default ones in FreeRTOS.h) */
+
+/* B0.4：允许运行时查询任务栈余量（uxTaskGetStackHighWaterMark）。
+ * 本工程 configCHECK_FOR_STACK_OVERFLOW=2 只做溢出检测，不提供余量查询 API；
+ * 开启后心跳日志可以打印"栈还剩多少字节"，调栈大小时有据可依，而不是拍脑袋。
+ * 代价：tasks.c 里多一个几十字节的小函数，可忽略。 */
+#define INCLUDE_uxTaskGetStackHighWaterMark      1
+
 /* USER CODE END Defines */
 
 #endif /* FREERTOS_CONFIG_H */

@@ -92,6 +92,15 @@ BSP_Status_t BSP_SDRAM_Init(void);
   */
 BSP_Status_t BSP_SDRAM_SelfTest(BSP_SDRAM_TestResult_t *result);
 
+/**
+  * @brief  查询 SDRAM 是否已完成上电初始化
+  * @retval 1 = 已就绪可以读写；0 = 未初始化
+  * @note   给其他 BSP 模块做前置依赖检查用。
+  *         比如 BSP_LCD_Init() 会先问一句，否则往 0xD0000000 写
+  *         会直接触发 BusFault（访问未配置的 FMC 区域）。
+  */
+uint8_t BSP_SDRAM_IsReady(void);
+
 #ifdef __cplusplus
 }
 #endif

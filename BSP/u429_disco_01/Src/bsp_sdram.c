@@ -131,41 +131,16 @@ static uint8_t s_sdram_ready = 0U;
 /* Private functions ---------------------------------------------------------*/
 
 /**
-  * @brief  毫秒级延时的"安全版"——不依赖 HAL tick
-  *
-  * 【为什么不能直接 HAL_Delay】
-  *   HAL_Delay 的实现是 `while ((HAL_GetTick() - start) < wait) {}`，
-  *   而 HAL_GetTick() 依赖 TIM6 中断在递增 uwTick。
-  *
-  *   FreeRTOS 有一条硬规矩（官方 FAQ「中断启用标志设置不正确」）：
-  *   **任何 FreeRTOS API 一旦在调度器启动前被调用，中断就会被故意关闭，
-  *     直到第一个任务开始执行才恢复。**
-  *
-  *   一旦 BSP_KEY_Init() 里的 xQueueCreateStatic() 被调用过，中断就处于关闭
-  *   状态，TIM6 中断进不来，uwTick 冻住 → HAL_Delay 永久死等。
-  *
-  *   ⚠️ 所以本工程把 SDRAM 排在 KEY 之前初始化（见 app_main.c 的表），
-  *      此时 HAL_Delay 其实是可用的。但这里仍然用空转实现，因为：
-  *        ① 不依赖初始化顺序，将来谁挪动表顺序都不会踩雷
-  *        ② 万一 TIM6 本身有故障，这段代码仍能正常干活
-  *
-  * 【精度】
-  *   主循环每圈约 4~6 个周期（取决于编译器优化），168MHz 下：
-  *       1 次自增 ≈ 30ns  →  33000 次 ≈ 1ms
-  *   取 33000 是保守估计，实际可能偏慢 20%~50%，对 SDRAM 上电等待**无所谓**
-  *   （手册要求最少等 100µs，等久了完全没问题）。
-  *
-  *   ⚠️ volatile 必须有，否则编译器会把整个空循环优化掉（延时变 0）。
+  * @brief  毫秒级延时
+  * @note   统一用 BSP_DelayMs。本模块虽然排在 KEY 之前初始化、
+  *         此时 HAL_Delay 理论上可用，但仍然不用它，原因有两条：
+  *           ① 不依赖初始化顺序，将来谁挪动 app_main.c 的表都不会踩雷
+  *           ② 万一 TIM6 本身有故障，这段代码仍能正常干活
+  *         手册要求上电后最少等 100µs，等久了完全没问题。
   */
 static void sdram_delay_ms(uint32_t ms)
 {
-    while (ms-- > 0U)
-    {
-        for (volatile uint32_t i = 0U; i < 33000U; i++)
-        {
-            __NOP();
-        }
-    }
+    BSP_DelayMs(ms);
 }
 
 /**
@@ -574,6 +549,15 @@ BSP_Status_t BSP_SDRAM_SelfTest(BSP_SDRAM_TestResult_t *result)
             (unsigned long)result->fail_addr);
 
     return BSP_ERR_VERIFY;
+}
+
+/**
+  * @brief  查询 SDRAM 是否已完成上电初始化
+  * @retval 1 = 已就绪；0 = 未初始化
+  */
+uint8_t BSP_SDRAM_IsReady(void)
+{
+    return s_sdram_ready;
 }
 
 /************************ (C) COPYRIGHT *****END OF FILE****/

@@ -74,16 +74,17 @@ typedef struct
   *        fatal 语义：
   *          - LED 失败 → 致命。灯是最基本的反馈，坏了后面什么都看不到
   *          - SDRAM 失败 → 致命。帧缓冲没地方放，LCD 也用不了
+  *          - LCD 失败 → 致命。屏是主要输出，坏了等于瞎子
   *          - KEY 失败 → 非致命。按键只是交互输入，坏了不该让板子停住
-  *          - LCD / GYRO 当前是占位实现（返回 ERR_NOT_INIT），暂设为非致命；
-  *            等实现后逐个改回 1
+  *          - GYRO 当前是占位实现（返回 ERR_NOT_INIT），暂设为非致命；
+  *            等 B0.6 实现后改回 1
   */
 static const AppBspInitItem_t s_bsp_init_table[] =
 {
     { "LED  ", BSP_LED_Init,   1U },
     { "SDRAM", BSP_SDRAM_Init, 1U },
     { "KEY  ", BSP_KEY_Init,   0U },
-    { "LCD  ", BSP_LCD_Init,   0U },
+    { "LCD  ", BSP_LCD_Init,   1U },
     { "GYRO ", BSP_Gyro_Init,  0U },
 };
 
@@ -187,6 +188,44 @@ static uint8_t app_led_selftest(void)
 }
 
 /**
+  * @brief  LCD 上电自检：三色闪一遍再留一个静态画面
+  * @note   验证三件事，一次看全：
+  *           ① 红/绿/蓝 三屏 —— 检查 LTDC 的 R/G/B 数据线有没有接错、
+  *              有没有某根线断了（少一根会缺色，接错会串色）
+  *           ② 彩条画面 —— 检查 DMA2D 填充和 SDRAM 带宽是否正常
+  *              如果有竖条错位或断裂，说明 SDRAM 刷新或时序有问题
+  *           ③ 最终停在彩条不动 —— 方便用眼观察有没有闪烁
+  *
+  *         ⚠️ 每色停留 300ms，用空转而非 HAL_Delay：本函数在
+  *            BSP_KEY_Init 之后调用，那时中断已被 FreeRTOS 关闭。
+  */
+static void app_lcd_selftest(void)
+{
+    static const uint16_t kColor[3] = { BSP_COLOR_RED, BSP_COLOR_GREEN, BSP_COLOR_BLUE };
+    static const char    *kName[3]  = { "RED", "GREEN", "BLUE" };
+    uint32_t i;
+
+    printf("[APP] LCD self-test: R/G/B 300ms each\r\n");
+
+    for (i = 0U; i < 3U; i++)
+    {
+        (void)BSP_LCD_Clear(kColor[i]);
+        printf("[APP]   %s\r\n", kName[i]);
+        BSP_DelayMs(300U);
+    }
+
+    /* 最终画面：黑底 + 四条彩色横条。
+     * 用 FillRect 而非逐像素，顺便验证局部填充的裁剪逻辑。 */
+    (void)BSP_LCD_Clear(BSP_COLOR_BLACK);
+    (void)BSP_LCD_FillRect(0U,  40U, BSP_LCD_WIDTH, 40U, BSP_COLOR_RED);
+    (void)BSP_LCD_FillRect(0U, 120U, BSP_LCD_WIDTH, 40U, BSP_COLOR_GREEN);
+    (void)BSP_LCD_FillRect(0U, 200U, BSP_LCD_WIDTH, 40U, BSP_COLOR_BLUE);
+    (void)BSP_LCD_FillRect(0U, 280U, BSP_LCD_WIDTH, 40U, BSP_COLOR_WHITE);
+
+    printf("[APP] LCD self-test done (should show 4 color bars)\r\n");
+}
+
+/**
   * @brief  故障停机：两灯同步快闪，永不返回
   * @note   ⚠️ 不依赖 tick / 中断 / 串口 —— 时基死了、中断全关了也能跑。
   *         这是它和普通闪灯的唯一区别，别顺手改成 HAL_Delay。
@@ -259,6 +298,14 @@ App_Status_t App_Init(void)
         (void)BSP_SDRAM_SelfTest(&sdram_ret);
     }
 #endif
+
+    /* ---- LCD 上电自检 ----
+     * 在这里跑而不是在 BSP_LCD_Init 里：初始化只做"让屏能显示"，
+     * 具体画什么属于应用层的事。这样换个画面不用动 BSP。
+     *
+     * ⚠️ 此时中断已被 FreeRTOS 关闭（BSP_KEY_Init 调过 xQueueCreateStatic），
+     *    所以里面对延时用的是空转而不是 HAL_Delay。 */
+    app_lcd_selftest();
 
     printf("[APP] ---- init done ----\r\n");
 

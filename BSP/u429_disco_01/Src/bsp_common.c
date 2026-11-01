@@ -36,4 +36,22 @@ const char *BSP_StatusToStr(BSP_Status_t status)
     }
 }
 
+/**
+  * @brief  毫秒级空转延时
+  * @param  ms 毫秒数
+  * @note   实现原理见 bsp_common.h 的说明。这里只强调一点：
+  *         volatile 必须加在循环变量上，否则 -Os 下整个循环会被优化掉，
+  *         函数直接返回，延时为零。
+  */
+void BSP_DelayMs(uint32_t ms)
+{
+    while (ms-- > 0U)
+    {
+        for (volatile uint32_t i = 0U; i < BSP_DELAY_SPIN_PER_MS; i++)
+        {
+            __NOP();
+        }
+    }
+}
+
 /************************ (C) COPYRIGHT *****END OF FILE****/

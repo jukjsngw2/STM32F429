@@ -59,6 +59,42 @@ typedef enum
 /** @brief 把 BSP_Status_t 转成可读字符串，日志用 */
 const char *BSP_StatusToStr(BSP_Status_t status);
 
+/**
+  * @brief 空转延时每毫秒的循环次数
+  * @note  168MHz、-O0/-Os 下每次循环约 5~6 个周期，33000 次 ≈ 1ms。
+  *        **只有 bsp_common.c 用得到它**，放头文件是为了让系数可见可调 ——
+  *        将来换主频（比如 180MHz）只需要改这一处。
+  *        如果哪天实测发现延时不符，改这个数字即可，不要去改循环体。
+  */
+#define BSP_DELAY_SPIN_PER_MS       33000U
+
+/**
+  * @brief  毫秒级空转延时 —— 不依赖 tick、不依赖任何中断
+  * @param  ms 毫秒数
+  * @note   【什么时候必须用它，而不是 HAL_Delay】
+  *
+  *     这是本工程踩过的坑，务必记住：
+  *     只要代码里调用过**任何** FreeRTOS API（xQueueCreateStatic、
+  *     xTaskCreate 等），调度器启动前 FreeRTOS 会故意关闭中断，
+  *     直到第一个任务开始运行才恢复。窗口内 TIM6（HAL 时基）被屏蔽，
+  *     uwTick 不再累加 → HAL_Delay 永久死等，板子卡在那里。
+  *
+  *     所以这几类场合一律用本函数：
+  *       - BSP 初始化里的上电延时（SDRAM 100µs、LCD 复位 120ms）
+  *       - BSP_KEY_Init 之后、osKernelStart 之前的所有延时
+  *       - 故障停机灯效（时基本身就不可信了）
+  *
+  *   【精度】
+  *     按 168MHz 估算，每次循环约 5~6 个周期，系数 33000 ≈ 1ms。
+  *     实际误差 ±30%，只适合"停一下给人看"或"满足芯片手册最小值"，
+  *     **不要用来做精确计时**（那是 TIM 或 tick 的事）。
+  *
+  *   【为什么参数是系数而不是微秒】
+  *     只有"等够 X 毫秒"这一种需求，不提供微秒档 —— 微秒级延时应
+  *     用 DWT 周期计数器或 TIM，空转做不到准确。
+  */
+void BSP_DelayMs(uint32_t ms);
+
 /* Exported macro ------------------------------------------------------------*/
 
 /**

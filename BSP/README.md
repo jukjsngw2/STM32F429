@@ -1,10 +1,33 @@
 # BSP · 板级支持包（共享代码）
 
-**这个目录放什么**：四个工程都会用到的代码。**改一次，四个工程全部生效。**
+**这个目录放什么**：所有工程共用、绑定本板硬件的代码。**改一次，全部生效。**
 
 **不放什么**：
-- CubeMX 生成的外设初始化（那些在 `projects/Px_xxx/Core/Src/`）
-- 只在某个项目用到的业务逻辑（那些在 `projects/Px_xxx/App/`）
+- CubeMX 生成的外设初始化（那些在 `Core/Src/`）
+- 只在某个项目用到的业务逻辑（那些在 `App/`）
+
+---
+
+## 当前状态（B0.1 骨架已建立，2026-11-01）
+
+骨架已建好并**通过实际编译验证**（`arm-none-eabi-gcc 14.3.1`，零警告）。
+
+| 文件 | 状态 | 说明 |
+|---|---|---|
+| `u429_disco_01/Inc/bsp_common.h` | ✅ 完整 | BSP 统一错误码、日志宏、`BSP_CHECK` |
+| `u429_disco_01/Src/bsp_common.c` | ✅ 完整 | `BSP_StatusToStr()` |
+| `u429_disco_01/Inc+Src/bsp_sdram.*` | 🔲 占位 | 头文件参数齐全；实现返回 `ERR_NOT_INIT`，B0.3 写 |
+| `u429_disco_01/Inc+Src/bsp_lcd.*` | 🔲 占位 | 同上，B0.3/B0.5 写 |
+| `u429_disco_01/Inc+Src/bsp_gyro.*` | 🔲 占位 | 同上，B0.6 写 |
+| `Components/{l3gd20,ili9341}/` | ⬜ 空 | 只有 `.gitkeep` 和用途说明 |
+| `Framework/{Inc,Src,port}/` | ⬜ 空 | 同上 |
+
+**占位函数为什么返回 `BSP_ERR_NOT_INIT` 而不是留空**：空函数体会让调用者以为成功，
+继续用未初始化的外设，最后触发 HardFault 还找不到原因。返回明确错误码，
+日志里一眼看出"这一步还没做"。
+
+> `App_Init()` 目前会依次调用这三个函数并打印结果，**所以它们已经真的被链接进 ELF**。
+> 这样如果 CMake 里路径写错，编译时立刻暴露，而不是等到 B0.3 写实现才发现。
 
 ---
 
@@ -146,19 +169,19 @@ grep -rn "MX_.*_Init" BSP/                   # 只应有"调用"，不应有"定
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Inc
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../BSP/u429_disco_01/Inc
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../BSP/Components/l3gd20/inc
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../BSP/Components/ili9341/inc
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../BSP/Framework/Inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/../BSP/u429_disco_01/Inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/../BSP/Components/l3gd20/inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/../BSP/Components/ili9341/inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/../BSP/Framework/Inc
 )
 
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../BSP/u429_disco_01/Src/bsp_clock.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../BSP/u429_disco_01/Src/bsp_sdram.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../BSP/u429_disco_01/Src/bsp_clock.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../BSP/u429_disco_01/Src/bsp_sdram.c
     # 用到哪个加哪个
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../BSP/Framework/Src/log.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../BSP/Framework/Src/fps_probe.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../BSP/Framework/Src/log.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../BSP/Framework/Src/fps_probe.c
 )
 ```
 

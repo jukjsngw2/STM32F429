@@ -1,0 +1,2 @@
+# 本目录放第三方库的胶水代码：lv_port_disp.c、lv_port_indev.c、ff_port.c
+# 由 B0.7（LVGL）和 P2（FatFS）创建。

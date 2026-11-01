@@ -42,20 +42,76 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined library search paths
 )
 
-# Add sources to executable
+# =============================================================================
+#  【用户区 1】你自己写的源文件
+# =============================================================================
+#
+#  ★ 规则：这里每加一个 .c，就必须真实存在。写错路径 → 配置阶段立刻报错。
+#    新增 .c 后必须重跑 `cmake --preset Debug`，不能只 --build。
+#
+#  ★ 为什么不写 file(GLOB ...)：
+#    GLOB 在新增文件后不会自动感知。忘了重配置就会悄悄少编译一个文件，
+#    然后链接时报一堆 undefined reference，排查很费时间。
+#    一个个列出来虽然啰嗦，但漏了会立刻报错，反而安全。
+#
+#  ★ 路径说明：BSP 与本文件同级，所以是 ${CMAKE_CURRENT_SOURCE_DIR}/BSP/...
+#    如果哪天把工程挪进 projects/ 子目录，这里要改成 ../../BSP/...
+#
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user sources here
+    # ---- App：应用层（业务逻辑）----
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_main.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_retarget.c
+
+    # ---- BSP 板级：绑本板引脚的部分 ----
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_common.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_sdram.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_lcd.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_gyro.c
+
+    # ---- BSP 芯片级：与引脚无关的器件驱动 ----
+    # ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/l3gd20/src/l3gd20.c
+    # ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/ili9341/src/ili9341.c
+
+    # ---- BSP 工具层 ----
+    # ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Framework/Src/fps_probe.c
 )
 
-# Add include paths
+# =============================================================================
+#  【用户区 2】头文件搜索路径
+# =============================================================================
+#
+#  ★ 只写目录，不写文件。目录不存在时 CMake 不报错，但 #include 会失败。
+#  ★ 顺序不影响功能，但建议按"就近原则"排：先自己的，再共享的。
+#
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user defined include paths
+    # ---- App ----
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Inc
+
+    # ---- BSP：注意 Components 下是 Inc 还是 inc，大小写必须准 ----
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/l3gd20/inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/ili9341/inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Framework/Inc
 )
 
-# Add project symbols (macros)
+# =============================================================================
+#  【用户区 3】编译宏
+# =============================================================================
+#
+#  ★ 这里的宏对所有源文件生效。CubeMX 自己的 MX_Defines_Syms 在
+#    cmake/stm32cubemx/CMakeLists.txt 里，不要动那个文件。
+#
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user defined symbols
+    # ---- 应用标识 ----
+    APP_NAME="STM32F429-B0"
+
+    # ---- BSP 日志开关：调试打开，发布关掉 ----
+    # BSP_LOG_ENABLE=0
+
+    # ---- 芯片型号，供 BSP 内部做条件编译 ----
+    BSP_BOARD_MB1075_C01
 )
+
 
 # Remove wrong libob.a library dependency when using cpp files
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)

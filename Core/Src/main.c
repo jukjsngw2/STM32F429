@@ -32,7 +32,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "app_main.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -107,10 +107,27 @@ int main(void)
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
 
+  /* ---- 应用层初始化 ----
+   * 此时外设（GPIO/FMC/SPI5/LTDC/UART）都已就绪，但 FreeRTOS 调度器还没启动。
+   * 所以这里**不能**用 osDelay / osMessageQueue 之类的 RTOS API。
+   *
+   * 返回值检查是刻意的：初始化失败就别往下走，停在错误里比带病运行好排查。 */
+  if (App_Init() != APP_OK)
+  {
+    /* 初始化失败：停在这里等调试器，同时 LED 常亮作为视觉信号 */
+    Error_Handler();
+  }
+
   /* USER CODE END 2 */
 
   /* Call init function for freertos objects (in cmsis_os2.c) */
   MX_FREERTOS_Init();
+
+  /* ---- 应用层主入口 ----
+   * ⚠️ 当前 B0.3 骨架版：App_Main() 内部是 while(1) 心跳循环，不会返回。
+   *    所以 osKernelStart() 暂时到不了 —— 这是预期行为，先验证链路。
+   *    B0.4 会改成"创建任务后 return"，让调度器接管。 */
+  (void)App_Main();
 
   /* Start scheduler */
   osKernelStart();

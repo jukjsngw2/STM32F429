@@ -11,25 +11,25 @@
   *    多个任务同时 printf 会输出"缝合怪"—— 实测见过 `AppTouTask` 和
   *    `stack 768 B`，实际应为 AppTouchTask / 1024 B。
   *
-  * ⚠️ 光给 _write 加锁不够：_write 只是最后一步，污染发生在更早的格式化阶段。
-  *    所以必须把整个 printf 包起来 —— 即 **任务里一律用 APP_Printf()**。
-  *    调度器启动前的裸 printf 只有一个上下文，无需加锁，可以保留。
-  ******************************************************************************
-  */
+ * ⚠️ 光给 _write 加锁不够：_write 只是最后一步，污染发生在更早的格式化阶段。
+ *    所以必须把整个 printf 包起来 —— 即 **任务里一律用 APP_Printf()**。
+ *    调度器启动前的裸 printf 只有一个上下文，无需加锁，可以保留。
+ *
+ * 【分层说明】本文件只管 newlib 的胶水（互斥量 + _write 覆盖），
+ *    真正的串口发送在 BSP_UART1_Send()（bsp_uart.c）。这样 App 层
+ *    不再 include "usart.h"、不再摸 huart1 句柄 —— G1 判据要求
+ *    `grep -rn HAL_ App/` 干净，而 printf 恰恰是最容易漏掉的那一处。
+ ******************************************************************************
+ */
 
 /* Includes ------------------------------------------------------------------*/
 #include <stdarg.h>
 #include <stdio.h>          /* vprintf */
-#include "main.h"
-#include "usart.h"
+#include "app_retarget.h"
+#include "bsp_uart.h"
 
 #include "FreeRTOS.h"
 #include "semphr.h"
-
-/* Private define ------------------------------------------------------------*/
-
-/** @brief 每个字节的发送超时（ms）。115200 下 1 字节约 87μs，1ms 余量很大 */
-#define RETARGET_TX_TIMEOUT_PER_BYTE    1U
 
 /* Private variables ---------------------------------------------------------*/
 
@@ -60,6 +60,10 @@ static void retarget_mutex_init(void)
 /**
   * @brief  带锁的 printf —— **任务里请一律用它**
   * @note   调度器未启动时退化成直接 printf（只有一个上下文）。
+  *
+  * @note   ⚠️ 首次调用会顺带懒初始化 UART1：printf 的重定向链在这里才真正
+  *         接上串口。main.c 里 CubeMX 已经调过 MX_USART1_UART_Init，
+  *         BSP_UART1_Init 是幂等的，这次调用只是把 s_ready 置上。
   */
 int APP_Printf(const char *fmt, ...)
 {
@@ -67,6 +71,7 @@ int APP_Printf(const char *fmt, ...)
     int ret;
     BaseType_t locked = pdFALSE;
 
+    (void)BSP_UART1_Init();
     retarget_mutex_init();
 
     if ((s_print_mutex != NULL) && (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED))
@@ -95,6 +100,9 @@ int APP_Printf(const char *fmt, ...)
   *
   * @note   ⚠️ 这里**不再加锁** —— 锁已在 APP_Printf() 外面拿了，
   *         非递归互斥量重复获取会死锁。
+  *
+  * @note   发送细节全在 BSP_UART1_Send()：本文件只负责 newlib 的胶水，
+  *         不碰 huart1 句柄（CubeMX 随时可能重新生成 usart.c）。
   */
 int _write(int file, char *ptr, int len)
 {
@@ -105,11 +113,9 @@ int _write(int file, char *ptr, int len)
         return 0;
     }
 
-    /* huart1 是 CubeMX 在 usart.c 里定义的全局变量（extern 声明在 usart.h） */
-    (void)HAL_UART_Transmit(&huart1,
-                            (uint8_t *)ptr,
-                            (uint16_t)len,
-                            (uint32_t)len * RETARGET_TX_TIMEOUT_PER_BYTE);
+    /* ⚠️ 失败也返回 len：newlib 看到"写的比要的少"会在上层重试，
+     *    串口真丢字节时重试只会重复丢。这里静默吞掉，由 BSP 层自行记录。 */
+    (void)BSP_UART1_Send((const uint8_t *)ptr, (uint32_t)len);
 
     return len;
 }

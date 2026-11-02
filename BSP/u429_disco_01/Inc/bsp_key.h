@@ -102,6 +102,25 @@ BSP_KEY_Event_t BSP_KEY_WaitEvent(BSP_KEY_Id_t id, uint32_t timeout_ms);
 uint8_t BSP_KEY_IsPressed(BSP_KEY_Id_t id);
 
 /**
+  * @brief  读按键的**原始电平**：1 = 按下，0 = 松开
+  * @param  id 按键编号
+  * @retval 原始电平，未经消抖
+  *
+  * @note   【与 BSP_KEY_IsPressed() 的区别，别用错】
+  *         - IsPressed()：推进消抖状态机，结果要 20ms 才变化，但**要求
+  *           HAL tick 在走**（内部用 HAL_GetTick 计时）。
+  *         - ReadRaw()：一条 GPIO 读指令，绝对可靠，但机械抖动会原样读出来。
+  *
+  *         "按住 B1 上电"这类**调度器启动前**的判断必须用 ReadRaw：
+  *         那个窗口里 tick 已经冻住（调过 FreeRTOS API 后中断被关），
+  *         IsPressed 会永远返回上一次的 stable 值 —— 表现为"怎么按都不进校准"。
+  *
+  * @note   需要消抖自己在外层做：连续采 N 次、全部为按下才认。
+  *         这正是 app_touch_cal.c 里 10 次 × 10ms 的写法。
+  */
+uint8_t BSP_KEY_ReadRaw(BSP_KEY_Id_t id);
+
+/**
   * @brief  EXTI 中断处理，经 HAL_GPIO_EXTI_Callback 链路进来
   * @note   用户不需要手动调用。声明成公开只是为了便于在 ISR 里加断点。
   */

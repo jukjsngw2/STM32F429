@@ -423,8 +423,12 @@ uint8_t APP_TouchCal_CheckBootRequest(void)
 
     for (i = 0U; i < 10U; i++)
     {
-        if (HAL_GPIO_ReadPin(BSP_KEY_B1_PORT, BSP_KEY_B1_PIN) !=
-            BSP_KEY_LEVEL_PRESSED)
+        /* ⚠️ 必须用 BSP_KEY_ReadRaw 而不是 BSP_KEY_IsPressed：
+         *    本函数在调度器启动前调用，此时 uwTick 已冻住（调过 FreeRTOS API
+         *    后中断被关），IsPressed 内部的 20ms 消抖永远走不完，
+         *    结果恒定返回 0 —— 表现为"怎么按住上电都不进校准"。
+         *    消抖在这里由 10 次 × 10ms 的外层循环完成。 */
+        if (BSP_KEY_ReadRaw(BSP_KEY_B1) == 0U)
         {
             return 0U;      /* 只要有一次不是按下，就认定没按住 */
         }

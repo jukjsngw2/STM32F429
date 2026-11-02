@@ -70,6 +70,28 @@ typedef enum
 const char *BSP_StatusToStr(BSP_Status_t status);
 
 /**
+  * @brief  系统时钟快照
+  * @note   App 层不再直接问 HAL_RCC_*，启动 banner 打印这一个结构体就够了。
+  *         字段都是 Hz。
+  */
+typedef struct
+{
+    uint32_t sysclk_hz;     /**< SYSCLK，本板 168 MHz */
+    uint32_t hclk_hz;       /**< AHB = HCLK */
+    uint32_t pclk1_hz;      /**< APB1（≤42 MHz） */
+    uint32_t pclk2_hz;      /**< APB2（≤84 MHz） */
+} BSP_ClockInfo_t;
+
+/**
+  * @brief  读取当前系统时钟
+  * @param  info 输出结构体，不能为 NULL
+  * @retval BSP_OK / BSP_ERR_PARAM
+  * @note   纯查询，随时可调（含中断上下文）。内部读 HAL_RCC 缓存值，
+  *         不触发任何外设访问 —— 时钟被改过（PLL 重配）时调用方需自己知道。
+  */
+BSP_Status_t BSP_GetClockInfo(BSP_ClockInfo_t *info);
+
+/**
   * @brief 空转延时每毫秒的循环次数
   * @note  168MHz、-O0/-Os 下每次循环约 5~6 个周期，33000 次 ≈ 1ms。
   *        **只有 bsp_common.c 用得到它**，放头文件是为了让系数可见可调 ——
@@ -104,6 +126,42 @@ const char *BSP_StatusToStr(BSP_Status_t status);
   *     用 DWT 周期计数器或 TIM，空转做不到准确。
   */
 void BSP_DelayMs(uint32_t ms);
+
+/** @brief DWT 周期计数器每微秒的计数，由 BSP_DelayUs() 首次调用时算出 */
+#define BSP_DWT_CYCLES_PER_US       (SystemCoreClock / 1000000U)
+
+/**
+  * @brief  微秒级空转延时 —— 同样不依赖 tick、不依赖中断
+  * @param  us 微秒数
+  * @note   【为什么不能用 BSP_DelayMs(0) 或 HAL_Delay 凑】
+  *
+  *     本项目里唯一需要微秒的地方是"开机自检测一个 200ms"
+  *     （app_main.c）。那里偏偏处在 FreeRTOS 已关中断、uwTick 冻住的窗口内，
+  *     用 HAL_Delay 会死等（见 BSP_DelayMs 的说明）。
+  *
+  *     解决靠内核自带的 DWT->CYCCNT —— 它由 CPU 时钟驱动，与中断无关，
+  *     是"时基是否可信"这个问题唯一的可靠答案。副作用是它比 HAL_GetTick()
+  *     准得多：空转延时按循环次数估算，误差 ±30%；DWT 是 ±0%。
+  *
+  *   【精度与限制】
+  *     - 精度：168MHz 下 1 个计数 = 5.95ns，实际误差来自"进入/退出函数"的
+  *       几个周期，微秒级以上可忽略。
+  *     - DWT 32 位，168MHz 下 **25.6 秒回绕一次**。本函数只用差值，
+  *       单次延时远小于 25.6s，无害；但**不要**拿 CYCCNT 累加做长时计时
+  *       （要长时计时请参照 fps_probe.c 的 64 位展开写法）。
+  *     - 若调试器把 TRCENA 关掉导致 DWT 不可用，退化为 BSP_DelayMs 近似。
+  */
+void BSP_DelayUs(uint32_t us);
+
+/**
+  * @brief  读一次毫秒计数器（**只读，不等待**）
+  * @retval 上电以来的毫秒数；中断被关闭导致 tick 不前进时返回冻结值
+  * @note   存在的意义是"探测 tick 到底有没有在走"，不是用来计时的：
+  *         调度器启动前调过 FreeRTOS API 后 uwTick 会冻住，此时本函数
+  *         返回恒定值 —— 调用方连读两次就能判断时基死活。
+  *         ⚠️ 真正需要可靠时间差时用 BSP_DelayUs 或 DWT。
+  */
+uint32_t BSP_GetTick(void);
 
 /* Exported macro ------------------------------------------------------------*/
 

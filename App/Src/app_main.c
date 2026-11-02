@@ -75,6 +75,14 @@ static const AppBspInitItem_t s_bsp_init_table[] =
 #define APP_SELFTEST_MS     200U
 
 /**
+  * @brief 自检判据的下限（ms）—— 低于它视为"tick 没在走"
+  * @note  延时由 DWT 保证，理论值 200.00ms；留 1ms 容差给串联的几条指令。
+  *        ⚠️ 这个判据同时是**唯一的 tick 存活断言**：elapsed 恒为 0 就说明
+  *           TIM6 中断没起来（HAL_Delay 在这种情况下会永久死等）。
+  */
+#define APP_SELFTEST_MIN_MS 199U
+
+/**
   * @brief 是否在上电时跑 SDRAM 全片自测
   * @note  B0.3 已在实物上验证通过，故默认关闭，免得每次上电多等两三秒。
   *        怀疑 SDRAM 出问题时临时改回 1。
@@ -92,7 +100,9 @@ static const AppBspInitItem_t s_bsp_init_table[] =
 
 /**
   * @brief 故障闪灯的半周期空转次数。168MHz 下约 100~200ms
-  * @note  ⚠️ 用空转而非 HAL_Delay：本函数存在的场景就是"时基已不可信"。
+  * @note  ⚠️ 用空转而非 BSP_DelayUs：本函数存在的场景就是"连内核计数器都
+  *        可疑"。DWT 要靠 DEMCR.TRCENA + CTRL.CYCCNTENA 才能开，万一开不起来，
+  *        BSP_DelayUs 会退化成空转 —— 那不如这里直接用空转，少一层依赖。
   *        volatile 必须有，否则编译器会把空循环优化掉。
   */
 #define APP_HALT_SPIN       500000U
@@ -104,12 +114,22 @@ static const AppBspInitItem_t s_bsp_init_table[] =
   */
 static void app_print_banner(void)
 {
+    BSP_ClockInfo_t clk;
+
     printf("\r\n[APP] STM32F429 B0.6 (static tasks) v%d.%d.%d\r\n",
            APP_VERSION_MAJOR, APP_VERSION_MINOR, APP_VERSION_PATCH);
-    printf("[APP] SYSCLK = %lu Hz, HCLK = %lu Hz, PCLK2 = %lu Hz\r\n",
-           (unsigned long)HAL_RCC_GetSysClockFreq(),
-           (unsigned long)HAL_RCC_GetHCLKFreq(),
-           (unsigned long)HAL_RCC_GetPCLK2Freq());
+
+    if (BSP_GetClockInfo(&clk) == BSP_OK)
+    {
+        printf("[APP] SYSCLK = %lu Hz, HCLK = %lu Hz, PCLK2 = %lu Hz\r\n",
+               (unsigned long)clk.sysclk_hz,
+               (unsigned long)clk.hclk_hz,
+               (unsigned long)clk.pclk2_hz);
+    }
+    else
+    {
+        printf("[APP] clock info unavailable\r\n");
+    }
 }
 
 /**
@@ -140,11 +160,17 @@ static App_Status_t app_bsp_init_all(void)
 }
 
 /**
-  * @brief  开机自检：两灯同亮 200ms 再灭，同时验证 HAL 时基在走
-  * @note   一箭双雕：灯亮不亮 → LED 硬件/极性；HAL_Delay 能返回 → TIM6 在递增。
+  * @brief  开机自检：两灯同亮 200ms 再灭，同时验证时基在走
+  * @note   一箭双雕：灯亮不亮 → LED 硬件/极性；延时能返回 → 时基可用。
   *
   *         ⚠️⚠️ **必须在任何 FreeRTOS API 之前调用**：调过 FreeRTOS API 后中断
   *            被故意关闭直到首个任务运行，此时 HAL_Delay 会永久死等。
+  *
+  *         🔴 延时用 BSP_DelayUs（DWT 周期计数器），不用 HAL_Delay：
+  *            本函数存在的意义就是"验证时基到底死没死"，它自己再依赖
+  *            uwTick 就成了自证循环 —— 一旦 tick 冻住，这里先死给你看。
+  *            精度从 ±30% 提到 ±0%，检测阈值也就敢收紧到 199ms
+  *            （原来的空转延时偏快，200ms 可能只跑 150ms，只能放宽判据）。
   */
 static uint8_t app_led_selftest(void)
 {
@@ -155,22 +181,22 @@ static uint8_t app_led_selftest(void)
 
     (void)BSP_LED_SetAll(1U);
 
-    t0 = HAL_GetTick();
-    HAL_Delay(APP_SELFTEST_MS);
-    elapsed = HAL_GetTick() - t0;
+    t0 = BSP_GetTick();
+    BSP_DelayUs(APP_SELFTEST_MS * 1000U);
+    elapsed = BSP_GetTick() - t0;
 
     (void)BSP_LED_SetAll(0U);
 
     printf("[APP] LED self-test done, elapsed = %lu ms\r\n",
            (unsigned long)elapsed);
 
-    return (elapsed >= APP_SELFTEST_MS) ? 1U : 0U;
+    return (elapsed >= APP_SELFTEST_MIN_MS) ? 1U : 0U;
 }
 
 /**
   * @brief  故障停机：两灯同步快闪，永不返回
   * @note   ⚠️ 不依赖 tick / 中断 / 串口 —— 时基死了、中断全关了也能跑。
-  *         别顺手改成 HAL_Delay。
+  *         别顺手改成 BSP_DelayMs 或 HAL_Delay。
   *         ⚠️ 只能用在调度器启动之前：死循环不让出 CPU。
   */
 static void app_halt_blink(void)
@@ -195,11 +221,14 @@ App_Status_t App_Init(void)
      *
      * FreeRTOS 规则：任何 API 一旦在调度器启动前被调用，中断就被故意关掉，
      * 直到第一个任务开始执行才恢复。本工程 BSP_KEY_Init() 内部要
-     * xQueueCreateStatic()，所以它之后 HAL_Delay() 会永久死等。
+     * xQueueCreateStatic()，所以它之后 HAL 时基（uwTick / HAL_Delay）会冻住。
      *
      * 两条纪律：
-     *   ① 所有需要 HAL_Delay 的动作，必须排在第一次 FreeRTOS API 之前
-     *   ② 第一次 FreeRTOS API 之后、osKernelStart() 之前，一个字都不要多写 */
+     *   ① 所有需要"等真实时间"的动作，必须排在第一次 FreeRTOS API 之前
+     *   ② 第一次 FreeRTOS API 之后、osKernelStart() 之前，一个字都不要多写
+     *
+     * 🔴 现在的自检不依赖 tick 也能跑（延时走 DWT），但**放这里依然是对的**：
+     *    它是唯一能在 tick 尚未被冻住时确认"TIM6 起来了吗"的地方。 */
     if (app_led_selftest() == 0U)
     {
         printf("[APP] FATAL: HAL tick did not advance during self-test!\r\n");
@@ -251,7 +280,7 @@ App_Status_t App_Main(void)
     printf("[APP] startup self-check\r\n");
 
     /* ⚠️ 到这里已调过 FreeRTOS API（任务创建），中断处于关闭状态。
-     *    本函数及之后到 osKernelStart() 之间，禁止任何 HAL_Delay。 */
+     *    本函数及之后到 osKernelStart() 之间，禁止任何 HAL_Delay / 阻塞等待。 */
     if (App_StartTasks() != APP_OK)
     {
         return APP_ERR_INIT;

@@ -177,6 +177,20 @@ uint8_t BSP_KEY_IsPressed(BSP_KEY_Id_t id)
     return s_key_ctx[id].stable;
 }
 
+uint8_t BSP_KEY_ReadRaw(BSP_KEY_Id_t id)
+{
+    if (id >= BSP_KEY_COUNT)
+    {
+        return 0U;
+    }
+
+    /* ⚠️ 这里**不检查 s_ready**，也**不碰状态机**：
+     *    "按住 B1 上电进入校准"发生在 BSP_KEY_Init() 之前 ——
+     *    那时 s_ready 还是 0，但 GPIO 早由 MX_GPIO_Init() 配好了，读得到。
+     *    唯一的代价是没有消抖，调用方自己连采几次即可。 */
+    return key_read_raw(id);
+}
+
 void BSP_KEY_EXTI_Handler(void)
 {
     if (s_ready == 0U)

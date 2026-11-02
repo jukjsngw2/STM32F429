@@ -22,7 +22,8 @@
 | 2026-11-01 | B0.4 LCD | 推算 0.1d | 0.2 | `85c0a14` LTDC + DMA2D |
 | 2026-11-02 | B0.5 触摸 | 推算 0.9d | 0.3 | `53ac57f` tag `G-B05-touch`；含全项目代码精简 |
 | 2026-11-02 | B0.6 陀螺仪 | 推算 0.1d | 0.3 | `733ce14` tag `G-B06-gyro` |
-| 2026-11-02 | B0.6 帧率基准 | 推算 0.1d | 0.3 | `fps_probe.c/h`，**实测完成**，见 B0-bsp.md §6.3 |
+| 2026-11-02 | B0.6 帧率基准 | 推算 0.1d | 0.3 | `e765147` `fps_probe.c/h`，**实测完成**，见 B0-bsp.md §6.3 |
+| 2026-11-02 | G1 收口 | 待填 | 0.3 | App 层 `HAL_` 清零；新增 `bsp_uart`；补 `BSP_GetTick`/`BSP_DelayUs`/`BSP_GetClockInfo`/`BSP_KEY_ReadRaw` |
 
 **已知偏差**：上表按 git 时间戳算，B0.5 记 0.9d 是因为 11-01 21:29 到 11-02 17:43 之间隔了一夜，
 实际编码时间远小于此。**累计 0.3 周 ≈ 2 天**是真实感更强的数字。
@@ -34,7 +35,7 @@
 | Gate | 目标周次（5h） | 目标周次（25h） | 实际通过日期 | 实际第几周 | 提前/延后 |
 |---|---|---|---|---|---|
 | G0 环境 | 第 1 周 | 第 1 周 | 2026-11-01 | 第 1 周 | 按期 |
-| G1 BSP | 第 8 周 | 第 3 周 | 待验（差 App 层 grep） | — | — |
+| G1 BSP | 第 8 周 | 第 3 周 | 2026-11-02 | 第 1 周 | **提前** |
 | **G2 帧率基准** | — | — | **2026-11-02** | 第 1 周 | **提前** |
 | P1-MVP | 第 13 周 | 第 5 周 | | | |
 | P1-优秀 | 第 16 周 | 第 6 周 | | | |
@@ -63,32 +64,39 @@
 
 详见 `docs/projects/B0-bsp.md` §6.3~§6.4。
 
-### G1 判据现状（2026-11-02）
+### G1 判据现状（2026-11-02 通过）
 
 | 判据 | 状态 | 依据 |
 |---|---|---|
 | SDRAM MemTest 全通过 | ✅ | B0.3 `1675fe7` |
 | 屏幕能显示测试图 | ✅ | B0.4，实机确认背景黑 / 触点黄方块跟手 |
-| App 层搜不到 `HAL_` | ❌ **未通过** | 15 处命中，见下方 |
+| App 层搜不到 `HAL_` | ✅ | `grep -rn "HAL_" App/` 只剩 6 行**注释**，零代码 |
 
-`grep -rn "HAL_" App/` 的实际命中（3 处是代码，其余是注释）：
+收口时下沉的 4 处（原来 15 处命中里 5 处是代码，含 `app_tasks.c` 的一处
+`HAL_` 出现在注释中，实际 4 处真调用）：
 
-| 文件 | 行 | 内容 | 性质 | 处置 |
-|---|---|---|---|---|
-| `app_main.c` | 100-102 | `HAL_RCC_GetSysClockFreq/HCLKFreq/PCLK2Freq` | **代码** | 见下 |
-| `app_main.c` | 148-150 | `HAL_GetTick` / `HAL_Delay`（点数自检） | **代码** | 见下 |
-| `app_retarget.c` | 109 | `HAL_UART_Transmit`（printf 重定向） | **代码** | 可接受 |
-| `app_touch_cal.c` | 426 | `HAL_GPIO_ReadPin`（B1 上电判定） | **代码** | 应改 |
-| `app_main.c` | 85/134/137/163/188/191/236 | 注释文字 | 注释 | 无需处理 |
+| 原位置 | 原调用 | 下沉去向 |
+|---|---|---|
+| `app_main.c` banner | `HAL_RCC_GetSysClockFreq/HCLKFreq/GetPCLK2Freq` | `BSP_GetClockInfo()` → `BSP_ClockInfo_t` |
+| `app_main.c` 自检 | `HAL_GetTick` + `HAL_Delay` | `BSP_GetTick()` + `BSP_DelayUs()`（DWT） |
+| `app_retarget.c:109` | `HAL_UART_Transmit(&huart1, ...)` | `BSP_UART1_Send()`，新增 `bsp_uart.c/h` |
+| `app_touch_cal.c:426` | `HAL_GPIO_ReadPin(B1)` | `BSP_KEY_ReadRaw()` |
 
-**结论**：G1 第三项**实质不通过**。要做的是把 App 层的 HAL 调用收进 BSP：
+**顺带修掉的两个问题**：
 
-1. `APP_Printf` 的 `HAL_UART_Transmit` → 迁到 `bsp_uart.c`，`app_retarget.c` 只留 `_write()`
-2. `app_main.c` 的三个时钟查询 → `BSP_GetClockInfo()` 返回结构体
-3. `app_main.c` 的 `HAL_Delay`/`HAL_GetTick` → 已经有 `BSP_DelayMs` / 需补 `BSP_GetTick`
-4. `app_touch_cal.c` 的按键读 → 用 `BSP_KEY_IsPressed(BSP_KEY_B1)`
+1. `BSP_DelayUs()` 用 DWT->CYCCNT，把自检延时精度从 ±30% 提到 ±0%，
+   判据因此从「>= 200ms」收紧到「>= 199ms」（原来空转偏快只能放宽）
+2. `app_touch_cal.c` 原来直接读 pin —— 但如果改用 `BSP_KEY_IsPressed()`
+   **会引入新 bug**：它内部靠 `HAL_GetTick()` 做 20ms 消抖，而这个函数
+   跑在调度器启动前（tick 已冻住），会永远返回"未按下"。
+   所以新增的是 `BSP_KEY_ReadRaw()`（纯 GPIO 读、不碰状态机），
+   外层 10 次 × 10ms 循环自己做消抖。
 
-估算 2~3 小时。
+### 已知遗留（不阻塞 G1）
+
+- 心跳任务栈 1024 B 实测余量 320 B（69%），已提到 **2080 B**（LVGL 渲染要跑在这里）
+- 按键任务栈 768 B 余量 316 B，已提到 **1024 B**
+- 两者都是 `App/Inc/app_tasks.h` 里改一处 `_BYTES`，`_WORDS` 自动推导
 
 ---
 

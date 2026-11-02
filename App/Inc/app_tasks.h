@@ -28,9 +28,23 @@ extern "C" {
 #define APP_TASK_NAME_HEART             "AppHeartTask"
 #define APP_TASK_NAME_TOUCH             "AppTouchTask"
 
-/** @brief 栈大小（**字节**，人类直观单位） */
-#define APP_TASK_STACK_KEY_BYTES        768U
-#define APP_TASK_STACK_HEART_BYTES      1024U
+/**
+  * @brief 栈大小（**字节**，人类直观单位）
+  * @note  ⚠️ 必须是 8 的倍数：Cortex-M 的 AAPCS 要求 8 字节对齐，栈顶由
+  *        port 向下取整，填奇数只会白白丢掉几个字节。
+  *
+  * @note  KEY 用 1024 U：实测高水位只剩 316 B，余量 < 45%。加 LVGL 的
+  *        按键事件回调后会再吃掉一截（表达式求值 + 格式化），趁早留够。
+  *
+  * @note  🔴 HEART 用 2080 U 不是浪费：B0.7 起 **LVGL 的渲染就在本任务里**
+  *        （设计上就是"心跳 = 界面节拍"），lv_timer_handler → 控件绘制 →
+  *        编译器临时区是调用链里最深的一段，1024 U 肯定爆。
+  *        2080 U 比 APP_TASK_STACK_TOUCH_BYTES 多整整一页，便于在串口日志里
+  *        一眼认出不是笔误 —— 但代价是 .bss 多 1 KB，F429 有 256 KB SRAM，
+  *        LVGL 阶段还有 80 KB 帧缓冲 + 控件对象要占，总占用必须仍是小头。
+  */
+#define APP_TASK_STACK_KEY_BYTES        1024U
+#define APP_TASK_STACK_HEART_BYTES      2080U
 
 /**
   * @brief 触摸任务栈

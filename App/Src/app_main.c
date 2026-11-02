@@ -30,6 +30,7 @@
 #include "bsp_touch.h"
 #include "bsp_gyro.h"
 #include "fps_probe.h"   /* G2 帧率基准，测完把 APP_FPS_PROBE 改回 0 */
+#include "app_lvgl.h"    /* B0.7：LVGL 初始化与界面 */
 
 /* Private types -------------------------------------------------------------*/
 
@@ -267,6 +268,26 @@ App_Status_t App_Init(void)
     FPS_Probe_RunAll();
     (void)BSP_LCD_Clear(BSP_COLOR_BLACK);
 #endif
+
+    /* ---- LVGL 初始化（B0.7）----
+     * 顺序约束（三条都是硬要求）：
+     *   ① 在 BSP_LCD_Init 之后 —— draw_buf 虽在内部 SRAM，但 LVGL 堆
+     *      (0xD0200000) 与帧缓冲都在 SDRAM，SDRAM 没起来会 BusFault；
+     *   ② 在触摸校准之后 —— 校准用裸 BSP 画角标，LVGL 界面盖上去会冲突；
+     *   ③ 在调度器启动之前 —— lv_init() 只做内存池与对象链表初始化，
+     *      不碰 tick（LV_TICK_CUSTOM 只在 lv_timer_handler 里被读取）。 */
+    if (App_LVGL_Init() != APP_OK)
+    {
+        printf("[APP] LVGL  : !! fatal, aborting init\r\n");
+        return APP_ERR_INIT;
+    }
+    printf("[APP] LVGL  : OK\r\n");
+
+    /* B0.7b 冒烟测试：三色块 + 版本号 + flush 统计。
+     * ⚠️ 这里只是建对象树，真正画到屏上要等第一个 lv_timer_handler()
+     *    （在 UI 任务里）。所以建完不延时也不清屏，交给调度器。
+     * 验完这一阶段可以注释掉。 */
+    App_LVGL_SmokeTest();
 
     printf("[APP] ---- init done ----\r\n");
 

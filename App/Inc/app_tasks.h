@@ -36,15 +36,21 @@ extern "C" {
   * @note  KEY 用 1024 U：实测高水位只剩 316 B，余量 < 45%。加 LVGL 的
   *        按键事件回调后会再吃掉一截（表达式求值 + 格式化），趁早留够。
   *
-  * @note  🔴 HEART 用 2080 U 不是浪费：B0.7 起 **LVGL 的渲染就在本任务里**
-  *        （设计上就是"心跳 = 界面节拍"），lv_timer_handler → 控件绘制 →
-  *        编译器临时区是调用链里最深的一段，1024 U 肯定爆。
-  *        2080 U 比 APP_TASK_STACK_TOUCH_BYTES 多整整一页，便于在串口日志里
-  *        一眼认出不是笔误 —— 但代价是 .bss 多 1 KB，F429 有 256 KB SRAM，
-  *        LVGL 阶段还有 80 KB 帧缓冲 + 控件对象要占，总占用必须仍是小头。
+  * @note  🔴 HEART 用 4096 U 不是浪费：B0.7 起 **LVGL 的渲染就在本任务里**
+  *        （设计上就是"心跳 = 界面节拍"），lv_timer_handler → _lv_disp_refr_timer
+  *        → 控件绘制 → 编译器临时区是调用链里最深的一段。
+  *
+  *        🔴 2080 U 实测爆栈（2026-11-02 上板验证）：调试器里看到
+  *           lv_timer_handler 的局部变量 idle_period_time 读出 0xA5A5A5A5
+  *           （FreeRTOS 的 tskSTACK_FILL_BYTE），time_till_next 被写成
+  *           一个栈地址 0x20001C70 —— 典型的栈帧被改写。
+  *           改成 4096 U 后栈帧完整，界面正常出图。
+  *
+  *        ⚠️ 如果将来界面更复杂（P1 陀螺仪曲线 + chart），先看
+  *           uxTaskGetStackHighWaterMark(AppHeartTaskHandle)，低于 25% 再加。
   */
 #define APP_TASK_STACK_KEY_BYTES        1024U
-#define APP_TASK_STACK_HEART_BYTES      2080U
+#define APP_TASK_STACK_HEART_BYTES      4096U
 
 /**
   * @brief 触摸任务栈

@@ -63,10 +63,12 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # app_tasks.c       RTOS 任务划分、任务体、按键动作
     # app_touch_cal.c   触摸屏四点交互校准（按 B1 上电进入）
     # app_retarget.c    printf → VCP 重定向
+    # app_lvgl.c        LVGL 初始化 + flush_cb + 界面骨架（B0.7）
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_main.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_tasks.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_touch_cal.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_retarget.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_lvgl.c
 
     # ---- BSP 板级：绑本板引脚的部分 ----
     # bsp_common.c     错误码字符串化 + 空转延时（无引脚依赖）
@@ -104,6 +106,66 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/l3gd20/inc
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/ili9341/inc
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Framework/Inc
+)
+
+# =============================================================================
+#  【用户区 2.5】LVGL v8.3（仓库级中间件，不归 CubeMX 管）
+# =============================================================================
+#
+#  ★ 为什么不把 192 个 .c 逐个列出来：
+#    上面【用户区 1】说的"不用 GLOB"是针对**自己的代码**——漏编译会报
+#    undefined reference，逐个列能立刻发现。但 LVGL 是第三方库，
+#    文件清单由上游决定，手抄 192 行既无意义又必然抄错。
+#    这里用 GLOB_RECURSE，代价是**升级 LVGL 版本后必须重跑
+#    `cmake --preset Debug`**，否则新增文件不会进构建。
+#
+#  ★ 为什么建独立 target 而不是塞进 target_sources(主程序)：
+#    ① 只有它能加 LV_CONF_INCLUDE_SIMPLE 这个宏（主程序加了会影响 App/BSP
+#       里任何 include "lv_conf.h" 的地方，语义变模糊）；
+#    ② LVGL 需要 -Wno-... 屏蔽一堆第三方警告，不能污染自己的代码。
+#
+set(LVGL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/Middlewares/Third_Party/LVGL/lvgl)
+
+file(GLOB_RECURSE LVGL_SRC CONFIGURE_DEPENDS
+    ${LVGL_DIR}/src/*.c
+)
+
+add_library(lvgl STATIC ${LVGL_SRC})
+
+target_include_directories(lvgl PUBLIC
+    ${LVGL_DIR}                 # 让上层写 #include "lvgl/lvgl.h"
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Inc    # lv_conf.h 在这，配合 LV_CONF_INCLUDE_SIMPLE
+    # lv_conf.h 里 LV_TICK_CUSTOM_INCLUDE 指向 lv_freertos_tick.h，它在这
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Framework/Inc
+)
+
+# ★ 两个宏缺一不可：
+#   LV_CONF_INCLUDE_SIMPLE —— 告诉 LVGL "配置就在 include 路径里找 lv_conf.h"，
+#                             不走默认的 ../../lv_conf.h 相对路径。
+#   LV_LVGL_H_INCLUDE_SIMPLE — 同理，让 lvgl/src/lvgl.h 用 "lvgl.h" 而非相对路径。
+target_compile_definitions(lvgl PUBLIC
+    LV_CONF_INCLUDE_SIMPLE
+    LV_LVGL_H_INCLUDE_SIMPLE
+)
+
+# ★ 继承 stm32cubemx 的 include 路径与宏（STM32F429xx / USE_HAL_DRIVER）。
+#   没有它，lv_gpu_stm32_dma2d.c 里 #include LV_GPU_DMA2D_CMSIS_INCLUDE
+#   展开成 "stm32f4xx.h" 会找不到文件。
+target_link_libraries(lvgl PUBLIC stm32cubemx)
+
+# ★ LVGL 是第三方代码，警告不归我们管。只关掉"会淹没有用信息"的那几个，
+#   不整体 -w（整体关闭会连真正的隐患一起藏起来）。
+#
+#   -Wno-unused-function：v8.3.11 的 lv_gpu_stm32_dma2d.c 里有 3 个函数
+#     （_lv_draw_stm32_dma2d_copy_buffer / lv_gpu_stm32_dma2d_wait_cb /
+#       lv_draw_stm32_dma2d_img）在当前配置下不可达，是上游遗留。
+#     它们是 static，不参与链接，纯属噪音。
+target_compile_options(lvgl PRIVATE
+    -Wno-unused-parameter
+    -Wno-unused-variable
+    -Wno-unused-function
+    -Wno-missing-field-initializers
+    -Wno-sign-compare
 )
 
 # =============================================================================
@@ -168,6 +230,10 @@ list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 # Add linked libraries
 target_link_libraries(${CMAKE_PROJECT_NAME}
     stm32cubemx
+
+    # LVGL v8.3：用户区 2.5 定义的静态库
+    # ★ 静态库有依赖顺序要求：lvgl 依赖 stm32cubemx，所以排在它后面
+    lvgl
 
     # libm：上面 -u _printf_float 拉进来的浮点 printf 依赖它
     # ★ 写 m，不要写 -lm。CMake 会自己加 -l，写成 -lm 会变成 -l-lm

@@ -123,6 +123,48 @@ BSP_Status_t BSP_LCD_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
 BSP_Status_t BSP_LCD_FillRectTo(uint32_t fb_addr, uint16_t x, uint16_t y,
                                 uint16_t w, uint16_t h, uint16_t color);
 
+/**
+  * @brief  把一块 RGB565 像素数据搬到**指定**帧缓冲的矩形区域（DMA2D M2M）
+  * @param  fb_addr 目标帧存起始地址
+  * @param  src     源像素缓冲区首地址（RGB565，行优先，紧密排列无 padding）
+  * @param  x,y,w,h 目标矩形（不裁剪，调用者保证在屏内）
+  * @retval BSP_OK / BSP_ERR_PARAM / BSP_ERR_HAL / BSP_ERR_TIMEOUT
+  *
+  * @note   🔴 这是 LVGL flush_cb 的唯一落点，也是本文件最容易写错的地方：
+  *
+  *   ① **M2M 模式，不是 R2M**。R2M 的 pdata 是"颜色值"（每像素都一样），
+  *      M2M 的 pdata 是"源地址指针"（每像素不同）。用错模式的结果是：
+  *      颜色值被当成指针 → 从地址 0x0000xxxx 取数据 → BusFault 或花屏。
+  *
+  *   ② **OOR 不是 0**。OOR = Output Offset = 每写完一行要跳过的像素数
+  *      = 屏宽 - w。漏设会让图像斜切（第 n 行左移 n×w 个像素）。
+  *      实测：240×32 横条 stride=0 vs 24×320 竖条 stride=216，
+  *      同样 7680 像素只差 1.20 倍耗时（docs/projects/B0-bsp.md §6.4），
+  *      说明 OOR 本身的开销很小，但**漏设就是错位，不是效率问题**。
+  *
+  *   ③ NLR 高 16 位是列数、低 16 位是行数。写反会只画一个像素或越界。
+  *
+  *   ④ src 必须是 32 字节对齐才不掉带宽（同 BSP_LCD_FB_ALIGN 的理由）。
+  *      LVGL 的 draw buffer 用静态数组 + __attribute__((aligned(32))) 保证。
+  *
+  * @note   ⚠️ 同步阻塞：内部轮询 DMA2D 直到完成才返回。
+  *         240×40 约 131µs，相对 16ms 刷新周期可忽略，不要急着改异步 ——
+  *         异步要处理 DMA2D 中断与 LVGL 的 lv_disp_flush_ready 时机，
+  *         出错时表现为"偶发花屏"，比同步难查一个数量级。
+  */
+BSP_Status_t BSP_LCD_CopyTo(uint32_t fb_addr, const void *src,
+                            uint16_t x, uint16_t y, uint16_t w, uint16_t h);
+
+/**
+  * @brief  取当前 LTDC 正在扫描的帧缓冲地址
+  * @retval SDRAM 内的地址；LCD 未初始化返回 0
+  * @note   单缓冲下恒等于 BSP_SDRAM_FB0_ADDR。
+  *         LVGL 的 flush_cb 用它决定"往哪块写"，将来做双缓冲切换时
+  *         只需在这里返回后台缓冲，调用方不用改。
+  */
+uint32_t BSP_LCD_GetActiveFramebuffer(void);
+
+
 /** @brief  以 (cx,cy) 为中心画实心方块（触点标记、校准角标用） */
 BSP_Status_t BSP_LCD_FillSquare(uint16_t cx, uint16_t cy, uint16_t size,
                                 uint16_t color);

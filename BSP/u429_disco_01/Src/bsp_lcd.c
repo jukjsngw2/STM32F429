@@ -245,6 +245,50 @@ static BSP_Status_t lcd_dma2d_fill(uint32_t fb, uint16_t color,
     return BSP_OK;
 }
 
+/**
+  * @brief  DMA2D M2M 模式：把 src 的紧密 RGB565 像素块搬到 fb 的矩形区域
+  * @note   与 lcd_dma2d_fill 的差别只有两点：模式从 R2M 换成 M2M
+  *         （pdata 从"颜色值"变成"源地址指针"）；源行偏移 FGOR 必须显式清 0。
+  */
+static BSP_Status_t lcd_dma2d_copy(uint32_t fb, const void *src,
+                                   uint16_t x, uint16_t y, uint16_t w, uint16_t h)
+{
+    uint32_t dst = fb + (((uint32_t)y * BSP_LCD_WIDTH) + x) * 2UL;
+
+    hdma2d.Init.Mode         = DMA2D_M2M;              /* 存储器 → 存储器 */
+    hdma2d.Init.ColorMode    = DMA2D_OUTPUT_RGB565;
+    hdma2d.Init.OutputOffset = (uint32_t)(BSP_LCD_WIDTH - w);
+
+    if (HAL_DMA2D_Init(&hdma2d) != HAL_OK)
+    {
+        return BSP_ERR_HAL;
+    }
+
+    /* 🔴 FGOR 必须显式清 0：
+     *    HAL_DMA2D_Init() 不碰 FGOR，DMA2D_SetConfig() 的 M2M 分支也只写 FGMAR。
+     *    如果上一次传输是 R2M（FillRect/Clear 之后），FGOR 残留旧值，
+     *    每行源地址会多跳若干个像素 → 图像斜切。这个 bug 只在
+     *    "先 FillRect 再 CopyTo" 的顺序下出现，单独测 CopyTo 永远正常。
+     *    源数据要求紧密排列（无 padding），所以偏移就是 0。 */
+    WRITE_REG(hdma2d.Instance->FGOR, 0U);
+
+    /* FGPFCCR：源格式 RGB565。M2M（非 PFC）模式下该寄存器不参与运算，
+     * 但显式设置可以在将来切换 M2M_PFC 时不遗漏。 */
+    WRITE_REG(hdma2d.Instance->FGPFCCR, DMA2D_INPUT_RGB565);
+
+    if (HAL_DMA2D_Start(&hdma2d, (uint32_t)src, dst, w, h) != HAL_OK)
+    {
+        return BSP_ERR_HAL;
+    }
+
+    if (HAL_DMA2D_PollForTransfer(&hdma2d, LCD_DMA2D_TIMEOUT_MS) != HAL_OK)
+    {
+        return BSP_ERR_TIMEOUT;
+    }
+
+    return BSP_OK;
+}
+
 /* Exported functions --------------------------------------------------------*/
 
 /**
@@ -445,6 +489,37 @@ uint16_t BSP_LCD_GetWidth(void)
 uint16_t BSP_LCD_GetHeight(void)
 {
     return (uint16_t)BSP_LCD_HEIGHT;
+}
+
+/**
+  * @brief  把 RGB565 像素块搬到指定帧缓冲（DMA2D M2M）
+  */
+BSP_Status_t BSP_LCD_CopyTo(uint32_t fb_addr, const void *src,
+                            uint16_t x, uint16_t y, uint16_t w, uint16_t h)
+{
+    if ((src == NULL) || (w == 0U) || (h == 0U))
+    {
+        return BSP_ERR_PARAM;
+    }
+
+    /* ⚠️ 与 FillRectTo 同一套越界拦截理由：DMA2D 不检查边界，
+     *    超出本帧末尾会直接踩到下一块缓冲（双缓冲时就是前台正在显示的帧）。 */
+    if (((uint32_t)x + w > BSP_LCD_WIDTH) || ((uint32_t)y + h > BSP_LCD_HEIGHT))
+    {
+        return BSP_ERR_PARAM;
+    }
+
+    return lcd_dma2d_copy(fb_addr, src, x, y, w, h);
+}
+
+/**
+  * @brief  取 LTDC 当前扫描的帧缓冲
+  * @note   单缓冲实现：s_fb_addr 在 Init 里设为 FB0 后再没变过。
+  *         将来加双缓冲时，这里返回"后台缓冲"，交换动作在 VSYNC 处做。
+  */
+uint32_t BSP_LCD_GetActiveFramebuffer(void)
+{
+    return s_fb_addr;
 }
 
 /************************ (C) COPYRIGHT *****END OF FILE****/

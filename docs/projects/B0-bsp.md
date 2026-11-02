@@ -787,6 +787,9 @@ uint32_t hz = FPS_Probe_GetRefreshHz();               /* 65 */
 
 ## 7. LVGL 移植（B0.7）
 
+> **状态**：B0.7a / B0.7b 已完成（2026-11-02），编译零警告。B0.7c/d 待上板实测。
+> 下面 §7.1 是选型记录，§7.5 起是**实际实施**，与规划阶段的想法有出入时以 §7.5 为准。
+
 ### 7.1 版本选择：v8 还是 v9？
 
 **只选一个，不要混**。两版 API 差异很大：
@@ -799,39 +802,183 @@ uint32_t hz = FPS_Probe_GetRefreshHz();               /* 65 */
 | 缓冲配置 | `lv_disp_draw_buf_init()` | `lv_display_set_buffers()` |
 | 文档成熟度 | 中文教程极多 | 官方主推，但中文资料少 |
 
-**推荐**：`[5h]` 节奏选 **v8**（中文资料多，卡住好查）；`[25h]` 节奏可以选 **v9**（更前沿，简历上不那么"旧"）。
+**决定：v8.3.11**（v8.3 LTS 末版）。理由：中文资料覆盖到 v8.3，LTS 分支 bug 收敛，且 v8 的 `lv_disp_drv_t` 风格与 BSP 层「配置结构体 + 回调」的写法更一致。
 
 ### 7.2 移植三件套
 
-| 要移植的 | 关键点 |
-|---|---|
-| **显示** | `flush_cb` 里用 **DMA2D 拷贝**到帧缓冲，然后 `lv_disp_flush_ready()` |
-| **输入** | 触摸/按键/编码器转成 LVGL 输入事件 |
-| **Tick** | 提供 `lv_tick_inc()` 的调用源（SysTick 或 TIM） |
+| 要移植的 | 关键点 | 本项目做法 |
+|---|---|---|
+| **显示** | `flush_cb` 里用 **DMA2D 拷贝**到帧缓冲，然后 `lv_disp_flush_ready()` | `BSP_LCD_CopyTo()`（DMA2D **M2M**），见 §7.6 |
+| **输入** | 触摸/按键/编码器转成 LVGL 输入事件 | B0.7c 待做 |
+| **Tick** | 提供 `lv_tick_inc()` 的调用源（SysTick 或 TIM） | ❌ 不用。改用 `LV_TICK_CUSTOM` 直读 FreeRTOS tick，见 §7.5 |
 
 ### 7.3 双缓冲 + DMA2D 的 flush 写法
 
+实际实现见 `App/Src/app_lvgl.c` 的 `lvgl_flush_cb()`。核心三行：
+
 ```c
-static void disp_flush(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_p) {
-    uint32_t w = area->x2 - area->x1 + 1;
-    uint32_t h = area->y2 - area->y1 + 1;
-    uint32_t *dst = fb_active + area->y1 * 240 + area->x1;
-
-    bsp_dma2d_copy(color_p, dst, w, h, w * 2, 480);   // 源 pitch = w*2
-
-    lv_disp_flush_ready(drv);   // ★ DMA2D 完成后必须调用，否则 LVGL 卡住
-}
+BSP_LCD_CopyTo(BSP_LCD_GetActiveFramebuffer(), color_p,
+               area->x1, area->y1,
+               (uint16_t)(area->x2 - area->x1 + 1),   /* ★ +1，闭区间 */
+               (uint16_t)(area->y2 - area->y1 + 1));
+lv_disp_flush_ready(disp_drv);                         /* ★ 漏了就卡第一帧 */
 ```
 
 > **最容易卡住的地方**：忘了调 `lv_disp_flush_ready()`。现象是画面刷了第一帧就不动了，`lv_timer_handler` 一直以为上一次 flush 还没完。
 
 ### 7.4 内存配置
 
-| 配置项 | 建议值 | 原因 |
+| 配置项 | 建议值 | 实际值 | 原因 |
+|---|---|---|---|
+| LVGL 显示缓冲 | ~~放 SDRAM~~ → **放内部 SRAM** | `s_buf1/s_buf2` = 240×40×2 = 19.2KB ×2 | 🔴 见下方更正 |
+| `LV_MEM_ADR` | — | `0xD0200000`（SDRAM，512KB） | 控件对象是低频分配，放 SDRAM 无妨，省内部 SRAM |
+| `LV_COLOR_DEPTH` | 16 | 16 | RGB565，省带宽 |
+
+> 🔴 **更正规划期的判断：draw_buf 不该放 SDRAM。**
+>
+> 规划时写的"显示缓冲放 SDRAM"是错的。LVGL 渲染对 draw_buf 是**密集按像素随机读写**（混合、抗锯齿、遮罩），而 SDRAM 的随机访问延迟比内部 SRAM 高一个数量级。实测 CPU 直写 SDRAM 全屏要 11.35 ms（§6.3），比 DMA2D 慢 10.7 倍——虽然那是顺序写，但已足以说明 SDRAM 不适合 CPU 密集访问。
+>
+> 正确的分工是：**draw_buf 放内部 SRAM（CPU 画）→ flush 时 DMA2D 顺序搬去 SDRAM 帧缓冲**。SDRAM 只承担"突发传输"这种它擅长的活。
+>
+> 38.4KB 内部 SRAM 装得下（当前 RAM 83.2KB / 192KB）。
+
+### 7.5 `lv_conf.h` 实际配置（与模板的全部差异）
+
+配置文件在 **`App/Inc/lv_conf.h`**（不是库目录，否则升级即丢）。
+
+| 宏 | 模板值 | 实际值 | 理由 |
+|---|---|---|---|
+| `LV_MEM_SIZE` | 48KB | **512KB** | 内部 SRAM 只有 192KB，必须用 SDRAM |
+| `LV_MEM_ADR` | 0 | **0xD0200000** | 见下方地址规划 |
+| `LV_DISP_DEF_REFR_PERIOD` | 30 | **16** | ≈60Hz；实测 240×32 刷新仅 105µs |
+| `LV_TICK_CUSTOM` | 0 | **1** | 直读 FreeRTOS tick，省一个定时器 |
+| `LV_USE_GPU_STM32_DMA2D` | 0 | **1** | 矩形填充/混合走硬件 |
+| `LV_GPU_DMA2D_CMSIS_INCLUDE` | 空 | **`"stm32f4xx.h"`** | 模板留空，不填直接编译报错 |
+| `LV_DPI_DEF` | 130 | **167** | 2.4 寸 240×320 屏的实际 PPI |
+| 字体 | 只开 14 | **12 / 14 / 16** | 状态栏小字 + 正文 + 标题 |
+| widget | 全开 | **只开 9 个** | arc/bar/btn/label/line/img/led/chart/slider/spinner |
+
+**SDRAM 地址规划**（与 `bsp_sdram.h` 对齐）：
+
+| 区域 | 地址 | 大小 |
 |---|---|---|
-| LVGL 显示缓冲 | 放在 SDRAM，每块 240×40×2 = 19.2KB | 太小则 flush 次数多，太大则双缓冲浪费 |
-| `LV_MEM_SIZE` | 64KB 以上，放 SDRAM | 对象多时容易溢出 |
-| `LV_COLOR_DEPTH` | 16 | RGB565，省带宽 |
+| FB0 | `0xD0000000` | 153,600 B (0x25800) |
+| FB1 | `0xD0025800` | 153,600 B |
+| 空闲 | `0xD004B000` ~ `0xD0200000` | 1.7 MB |
+| **LVGL 堆** | **`0xD0200000`** | **524,288 B** |
+| 空闲 | `0xD0280000` ~ `0xD0800000` | 5.5 MB |
+
+> ⚠️ LVGL 堆必须**远离**两个 FB。DMA2D 写 FB 时不做边界检查，池若紧贴 FB1，一次越界填充就把 LVGL 堆踩烂，表现为随机 HardFault 或控件乱码，极难定位。
+
+### 7.6 踩坑记录（前三个是"照文档写必踩"，第四个是上板实测才暴露）
+
+#### 坑 4：UI 任务栈 2080 B 不够，`lv_timer_handler()` 的栈帧被冲掉
+
+**现象**：上板后串口停在 `[TASK] AppHeartTask started`，屏幕背光亮但全黑，HardFault。
+调试器显示 `CFSR = 0x00020000`（只有 `UNDEFINSTR`）、`HFSR = 0x40000000`（`FORCED`），
+**没有任何访存错误位** —— 这个组合本身就排除了"野指针读写"，指向"跳到了非法地址执行"。
+
+**定案的证据不在 PC，在局部变量**。单步进 `lv_timer_handler()` 后发现：
+
+```c
+idle_period_time = 2779096485 = 0xA5A5A5A5   // FreeRTOS 的 tskSTACK_FILL_BYTE
+time_till_next   = 536911216  = 0x20001C70   // 一个栈地址
+```
+
+两个都是 `lv_timer_handler()` 的局部变量，一个读出了**栈填充值**，一个读出了**地址**。
+**局部变量被改写成"填充值"和"指针"，是栈帧被覆盖的典型特征** —— 栈溢出把变量本身冲掉了。
+
+**处理**：`APP_TASK_STACK_HEART_BYTES` 从 `2080` 改成 `4096`，立即正常出图。
+
+**余量实测**：`[APP] alive: beat=1000 | free key 556 B / heart 1664 B / touch 496 B`
+→ heart 实际用掉 **2432 B**，4096 B 只剩 40.6%。**P1 加 chart 曲线前必须再测一次高水位。**
+
+| 如果这么加栈 | 结果 |
+|---|---|
+| 2080 B | 崩。栈帧被冲，`UNDEFINSTR` |
+| 3072 B | 未实测，按 2432 B 用量推算余量只剩 20%，太紧 |
+| **4096 B** | ✅ 稳定，余量 40% |
+
+#### 坑 1：`LV_TICK_CUSTOM_INCLUDE "FreeRTOS.h"` 编译不过
+
+LVGL 官方文档给的写法是：
+
+```c
+#define LV_TICK_CUSTOM_INCLUDE "FreeRTOS.h"
+#define LV_TICK_CUSTOM_SYS_TIME_EXPR (xTaskGetTickCount() * portTICK_PERIOD_MS)
+```
+
+实际编译报两个错，且顺序互为死锁：
+
+| 报错 | 根因 |
+|---|---|
+| `implicit declaration of 'xTaskGetTickCount'` | 该函数声明在 `task.h`，**`FreeRTOS.h` 不包含 `task.h`** |
+| `#error "include FreeRTOS.h must appear in source files before include task.h"` | 想 include `task.h`，必须先 include `FreeRTOS.h` |
+
+**处理**：加一层桥接头 `BSP/Framework/Inc/lv_freertos_tick.h`，内部按正确顺序 include 并做幂等保护，`lv_conf.h` 指向它：
+
+```c
+/* lv_freertos_tick.h */
+#include "FreeRTOS.h"
+#include "task.h"
+#define LV_TICK_FREERTOS_MS()  ((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS))
+
+/* lv_conf.h */
+#define LV_TICK_CUSTOM_INCLUDE "lv_freertos_tick.h"
+#define LV_TICK_CUSTOM_SYS_TIME_EXPR  LV_TICK_FREERTOS_MS()
+```
+
+为什么不能直接在 `lv_conf.h` 里写两行 include：`lv_conf.h` 会被 LVGL 的 192 个 `.c` 任意包含，那些文件里 `FreeRTOS.h` 的包含状态不确定。
+
+#### 坑 2：`lv_disp_draw_buf_init` 的第三个参数是**单块**像素数
+
+```c
+lv_disp_draw_buf_init(&draw_buf, buf1, buf2, size_px);
+//                                             ↑ 每块各自的像素数
+//                                             不是总字节数，也不是两块之和
+```
+
+单缓冲时 `buf2` 必须传 **NULL**，不能把同一个 `buf1` 传两次（会导致 HardFault）。
+
+#### 坑 3：DMA2D M2M 的 `FGMAR` 是**源地址指针**，不是颜色值
+
+`HAL_DMA2D_Init()` 不碰 `FGOR`，`DMA2D_SetConfig()` 的 M2M 分支也只写 `FGMAR`。所以：
+
+```c
+hdma2d.Init.Mode = DMA2D_M2M;              /* ← M2M，不是 R2M */
+WRITE_REG(hdma2d.Instance->FGOR, 0U);      /* ← 必须显式清，否则残留旧值 */
+HAL_DMA2D_Start(&hdma2d, (uint32_t)src, dst, w, h);
+//                       ↑ 指针
+```
+
+| 写错的地方 | 症状 |
+|---|---|
+| 用 R2M 传颜色值 | 全屏纯色，或 BusFault |
+| `FGOR` 没清 | 图像斜切。**只在"先 FillRect 再 CopyTo"的顺序下出现**，单独测 CopyTo 永远正常 |
+| `OOR` 没设 | 逐行累进错位 |
+| `NLR` 高低位写反 | 只画一个像素或越界 |
+
+### 7.7 引入 LVGL 后的资源占用
+
+| 项 | 引入前 | 引入后 | 增量 |
+|---|---:|---:|---:|
+| FLASH | 94,772 B (4.5%) | **330,392 B (15.8%)** | +235.6 KB |
+| RAM (bss+data) | 43,512 B (22.1%) | **83,204 B (42.3%)** | +39.7 KB |
+| 其中显示缓冲 | — | 38,400 B | 两块 240×40 |
+
+RAM 增量主要是两块 draw_buf（各 19,200 B），与设计吻合。**内部 SRAM 还剩 108KB**，够 P1 阶段用。
+
+### 7.8 剩余工作
+
+| 步骤 | 内容 | 验收 |
+|---|---|---|
+| B0.7c | 触摸输入驱动（`lv_indev_drv_t` + `read_cb`） | 触点能按到按钮 |
+| B0.7d | 陀螺仪界面（arc 仪表 + chart 曲线） | 转动板子指针跟动 |
+| **上板实测** | **烧录验证 + 看 UI 任务栈余量** | 栈余 ≥512B；flush 平均 <500µs |
+| 收尾 | 关掉 `App_LVGL_SmokeTest()` | — |
+
+> 🔴 **上板第一件事看 `alive` 日志里 heart 栈余量。**
+> 社区有大量"FreeRTOS 下 LVGL 栈不够直接 HardFault"的案例，而且不是栈溢出检测能报出来的，是直接跑飞。本任务 2080B 是估算值，低于 512B 就加大 `APP_TASK_STACK_HEART_BYTES`。
 
 ---
 

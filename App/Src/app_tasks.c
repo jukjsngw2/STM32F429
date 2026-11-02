@@ -24,6 +24,7 @@
 #include "bsp_lcd.h"
 #include "bsp_touch.h"
 #include "bsp_gyro.h"
+#include "app_lvgl.h"           /* App_LVGL_Process / APP_UI_TICK_MS */
 #include "cmsis_os.h"
 
 /* 任务句柄。CubeMX 只保留 defaultTaskHandle，这三个归 App 层 */
@@ -33,11 +34,23 @@ osThreadId AppTouchTaskHandle = NULL;
 
 /* Private define ------------------------------------------------------------*/
 
-/** @brief 心跳任务的基准节拍（ms）。所有周期都由它分频得到 */
-#define HEART_TICK_MS           100U
+/**
+  * @brief UI 任务的基础节拍（ms）
+  * @note  🔴 B0.7 起从 100ms 降到 10ms：本任务现在同时驱动 LVGL。
+  *        LVGL 的刷新周期 LV_DISP_DEF_REFR_PERIOD = 16ms，
+  *        10ms 的轮询能保证"该刷新的时刻"最多晚一个节拍被发现。
+  *
+  *        为什么不取 5ms：lv_timer_handler() 内部自己比较时间戳决定
+  *        要不要刷新，5ms 轮询只是多出无意义的函数调用开销。
+  *
+  *        ⚠️ 所有周期都由本宏分频得到（见下面三个 TICKS 宏），
+  *           改这里就够，不要再去逐条改 if 里的取模常数。
+  */
+#define HEART_TICK_MS           APP_UI_TICK_MS
 
-#define HEARTBEAT_TICKS         (APP_HEARTBEAT_MS / HEART_TICK_MS)  /* 5 → 500ms */
-#define ALIVE_TICKS             (APP_ALIVE_LOG_MS / HEART_TICK_MS)  /* 100 → 10s */
+#define HEARTBEAT_TICKS         (APP_HEARTBEAT_MS / HEART_TICK_MS)  /* 50 → 500ms */
+#define ALIVE_TICKS             (APP_ALIVE_LOG_MS / HEART_TICK_MS)  /* 1000 → 10s */
+#define GYRO_LOG_TICKS          (1000U / HEART_TICK_MS)             /* 100 → 1s */
 
 /**
   * @brief 触摸指示方块的边长（像素）
@@ -203,7 +216,19 @@ void StartAppTouchTask(void const *argument)
 }
 
 /**
-  * @brief  心跳任务：固定节拍驱动绿灯与存活日志
+  * @brief  UI 任务：驱动 LVGL 渲染节拍 + 心跳灯 + 存活/陀螺仪日志
+  * @note   原名为「心跳任务」，B0.7 起兼管 LVGL。
+  *
+  * 🔴 为什么把 lv_timer_handler() 放在这里而不是新开一个任务：
+  *    ① 已有 2080B 栈，再加一个任务要多一份 TCB + 栈，得不偿失；
+  *    ② "界面节拍"与"心跳节拍"本质是同一件事——固定周期驱动；
+  *    ③ 本任务优先级 2，低于 defaultTask(3)，printf 不会被截断，
+  *       而 LVGL 渲染是纯 CPU 计算，让出一点给别人没有副作用。
+  *
+  * ⚠️ 栈警告：社区有大量"FreeRTOS 下 LVGL 栈不够直接 HardFault"的案例
+  *    （不是栈溢出检测报错，而是跑飞）。本任务 2080B 是估算值，
+  *    **第一次实测必须看 alive 日志里 heart 的剩余字节**，
+  *    低于 512B 就加大 APP_TASK_STACK_HEART_BYTES，不要犹豫。
   */
 void StartAppHeartTask(void const *argument)
 {
@@ -212,10 +237,11 @@ void StartAppHeartTask(void const *argument)
 
     (void)argument;
 
-    APP_Printf("[TASK] %s started (prio %u, stack %u B)\r\n",
+    APP_Printf("[TASK] %s started (prio %u, stack %u B, tick %u ms)\r\n",
            APP_TASK_NAME_HEART,
            (unsigned)APP_TASK_PRIO_HEART,
-           (unsigned)APP_TASK_STACK_HEART_BYTES);
+           (unsigned)APP_TASK_STACK_HEART_BYTES,
+           (unsigned)HEART_TICK_MS);
 
     for (;;)
     {
@@ -223,6 +249,18 @@ void StartAppHeartTask(void const *argument)
          *    时必须换 vTaskDelayUntil，别照抄这里。 */
         osDelay(HEART_TICK_MS);
         beat++;
+
+        /* LVGL 节拍：每拍都调（10ms），内部自己判断该不该真刷新。
+         * 返回值是"建议距离下次调用的毫秒数"，本设计不依赖它，
+         * 因为 osDelay 已经提供了固定节拍。 */
+        (void)App_LVGL_Process();
+
+        /* 冒烟测试的统计行，内部按 1s 节流。
+         * ⚠️ 用 xTaskGetTickCount() 而不是 osKernelGetTickCount()：
+         *    CMSIS-RTOS 包装层里后者被 #if 包住（要求 osKernelInitialize
+         *    走 CMSIS 路径），本工程由 CubeMX 直接调 xTaskCreate，
+         *    该符号不存在 → implicit declaration。两者语义完全相同。 */
+        App_LVGL_UpdateStat((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
 
         if ((beat % HEARTBEAT_TICKS) == 0U)                 /* 绿灯 500ms 翻转 */
         {
@@ -232,8 +270,13 @@ void StartAppHeartTask(void const *argument)
         }
 
         /* 陀螺仪 1s 一行。带 + 号便于转板子时看方向是否符合右手系。
-         * 读一次约 12μs，占用可忽略，不值得为它单开任务。 */
-        if ((beat % 10U) == 0U)
+         * 读一次约 12μs，占用可忽略，不值得为它单开任务。
+         *
+         * 🔴 B0.7 起改为 GYRO_LOG_TICKS（100 拍）而不是原来的 10 拍：
+         *    10 拍在 100ms 节拍下是 1s，但在 10ms 节拍下会变成 100ms 一行，
+         *    串口每秒 10 行会挤占 printf 缓冲，还可能让 UI 帧率抖动。
+         *    这是"改节拍必查所有取模常数"的典型例子。 */
+        if ((beat % GYRO_LOG_TICKS) == 0U)
         {
             BSP_Gyro_Data_t g;
 

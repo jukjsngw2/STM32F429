@@ -112,6 +112,17 @@ BSP_Status_t BSP_LCD_Clear(uint16_t color);
 BSP_Status_t BSP_LCD_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                               uint16_t color);
 
+/**
+  * @brief  在**指定**帧缓冲上填充矩形（双缓冲的后台缓冲、离屏缓冲用）
+  * @param  fb_addr 目标帧存起始地址，必须在 SDRAM 内且 32 字节对齐
+  * @note   ⚠️ 与 BSP_LCD_FillRect() 的两点差别，都是故意的：
+  *           ① 不检查 s_lcd_ready —— 离屏缓冲与屏幕是否初始化无关；
+  *           ② 不裁剪 —— 调用者要自己保证区域在屏内。
+  *         给 fps_probe 测双缓冲用；P1 的离屏渲染也会需要它。
+  */
+BSP_Status_t BSP_LCD_FillRectTo(uint32_t fb_addr, uint16_t x, uint16_t y,
+                                uint16_t w, uint16_t h, uint16_t color);
+
 /** @brief  以 (cx,cy) 为中心画实心方块（触点标记、校准角标用） */
 BSP_Status_t BSP_LCD_FillSquare(uint16_t cx, uint16_t cy, uint16_t size,
                                 uint16_t color);

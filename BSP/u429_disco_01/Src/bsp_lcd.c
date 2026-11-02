@@ -342,6 +342,26 @@ BSP_Status_t BSP_LCD_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
 
     return lcd_dma2d_fill(s_fb_addr, color, x, y, w, h);
 }
+/**
+  * @brief  在指定帧缓冲上填充矩形（不裁剪，供双缓冲/离屏渲染）
+  */
+BSP_Status_t BSP_LCD_FillRectTo(uint32_t fb_addr, uint16_t x, uint16_t y,
+                                uint16_t w, uint16_t h, uint16_t color)
+{
+    if ((w == 0U) || (h == 0U))
+    {
+        return BSP_ERR_PARAM;
+    }
+
+    /* ⚠️ 不裁剪但要拦越界：DMA2D 会照着 w/h 一路写下去，
+     *    超出本帧末尾就踩到下一块缓冲（双缓冲下就是踩到前台正在显示的帧）。 */
+    if (((uint32_t)x + w > BSP_LCD_WIDTH) || ((uint32_t)y + h > BSP_LCD_HEIGHT))
+    {
+        return BSP_ERR_PARAM;
+    }
+
+    return lcd_dma2d_fill(fb_addr, color, x, y, w, h);
+}
 
 BSP_Status_t BSP_LCD_FillSquare(uint16_t cx, uint16_t cy, uint16_t size,
                                 uint16_t color)

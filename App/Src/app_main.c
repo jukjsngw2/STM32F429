@@ -29,6 +29,7 @@
 #include "bsp_lcd.h"
 #include "bsp_touch.h"
 #include "bsp_gyro.h"
+#include "fps_probe.h"   /* G2 帧率基准，测完把 APP_FPS_PROBE 改回 0 */
 
 /* Private types -------------------------------------------------------------*/
 
@@ -79,6 +80,15 @@ static const AppBspInitItem_t s_bsp_init_table[] =
   *        怀疑 SDRAM 出问题时临时改回 1。
   */
 #define APP_SDRAM_SELFTEST  0
+
+/**
+  * @brief 是否在上电时跑帧率基准（G2 判据）
+  * @note  跑一次约 60 秒（6 模式 × 10 秒），串口打出结果表。
+  *        **测量手段不是功能**，拿到数据填进 docs/projects/B0-bsp.md §6.3
+  *        之后就改回 0，免得每次上电白等一分钟。
+  *        ⚠️ 只在调度器启动前跑（此时独占 CPU，测出的数字才干净）。
+  */
+#define APP_FPS_PROBE       0   /* 已实测完成，结果见 docs/projects/B0-bsp.md §6.3 */
 
 /**
   * @brief 故障闪灯的半周期空转次数。168MHz 下约 100~200ms
@@ -220,6 +230,14 @@ App_Status_t App_Init(void)
         printf("[APP] calibration finished, continuing boot\r\n");
         (void)BSP_LCD_Clear(BSP_COLOR_BLACK);
     }
+
+    /* 帧率基准（G2 判据）。
+     * ⚠️ 放在校准之后：校准会画角标，跑基准会把它冲掉。
+     * ⚠️ 必须放在任务创建之前：测量期间要求独占 CPU 且无人改 LTDC 地址。 */
+#if APP_FPS_PROBE
+    FPS_Probe_RunAll();
+    (void)BSP_LCD_Clear(BSP_COLOR_BLACK);
+#endif
 
     printf("[APP] ---- init done ----\r\n");
 

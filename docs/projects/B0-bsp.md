@@ -413,63 +413,299 @@ void bsp_dma2d_wait_done(void);   // 轮询或等中断
 
 **这是 B0 最重要的一步**。没有基线，后面所有性能优化都是盲猜。
 
+> ⚠️ **编号冲突提醒**：本章节标题里的 B0.6 指「帧率基准」，是 `02-roadmap.md` 拆分的
+> B0.1~B0.10 里的第 6 项。但实际工程里 **B0.6 这个号被陀螺仪驱动占用了**
+> （tag `G-B06-gyro`）。读文档时按「章节名」理解，别按编号对。
+>
+> 本节内容已按 **2026-11-02 实测**重写，与初版的预估数字有多处冲突，以实测为准。
+
+---
+
+### 6.0 实现位置与启用方式
+
+| 项 | 值 |
+|---|---|
+| 接口 | `BSP/Framework/Inc/fps_probe.h` |
+| 实现 | `BSP/Framework/Src/fps_probe.c` |
+| CMake | `CMakeLists.txt` 的「BSP 工具层」段 |
+| 启用开关 | `App/Src/app_main.c` 的 `APP_FPS_PROBE` |
+| 调用点 | `App_Init()` 内，触摸校准之后、任务创建之前 |
+
+**为什么放在那个位置**（三条约束，少一条数据就不可信）：
+
+1. **必须在 `BSP_LCD_Init()` 之后** —— 没屏可测
+2. **必须在任何任务运行之前** —— 测量期间要求独占 CPU 且无人改 LTDC 地址
+3. **必须在触摸校准之后** —— 校准会画角标，跑基准会把它冲掉
+
+**⚠️ 默认关闭**（`APP_FPS_PROBE = 0`）。它是**测量手段不是功能**，
+跑一次约 70 秒。只有改了渲染路径或换了屏才需要重跑。
+
+---
+
 ### 6.1 测什么
 
-| 场景 | 说明 |
-|---|---|
-| **A. CPU 直写单缓冲** | `for` 循环直接写显存像素 |
-| **B. CPU 直写双缓冲 + 交换** | 写后台 → 等 VSYNC → 切地址 |
-| **C. DMA2D 填充 + 双缓冲** | 全硬件路径 |
-| **D. LVGL 局部刷新** | 脏矩形 + DMA2D flush |
+| 枚举 | 名称 | 一帧的定义 |
+|---|---|---|
+| `FPS_MODE_CPU_SINGLE` | CPU single | CPU 逐像素写满 240×320 单缓冲 |
+| `FPS_MODE_CPU_DOUBLE` | CPU double | 同上，写后台缓冲 + VSYNC 交换 |
+| `FPS_MODE_DMA2D_SINGLE` | DMA2D single | 一次 `HAL_DMA2D_Start` 填满屏 |
+| `FPS_MODE_DMA2D_DOUBLE` | DMA2D double | 同上 + VSYNC 交换 |
+| `FPS_MODE_DMA2D_BLOCKS_64` | DMA2D 20blk | **切 20 块 64×64 全部刷一遍**算一帧 |
+| `FPS_MODE_DMA2D_LOCAL_TENTH` | DMA2D 10% | 刷一块 24×320（占全屏 10%）算一帧 |
+| `FPS_MODE_DMA2D_OVERHEAD` | overhead | 不测 fps，拆分单次调用的三段耗时 |
 
-### 6.2 怎么测
+**全部用纯色填充，刻意不加计算量**。基准要可比较，掺进绘图逻辑就变成
+测 CPU 而不是测显存带宽了。
+
+#### 🔴 为什么 `20blk` 要「刷满一屏」而不是「刷一块」
+
+初版曾用「刷一块 64×64 = 一帧」，测出 **15378 fps**。这个数字没有工程意义：
+
+- 真实场景不会一帧只刷一块就结束，UI 还要跑逻辑、处理触摸
+- 「一帧刷 N 块」才对应「这一屏多久更新完」这个真正要回答的问题
+
+---
+
+### 6.2 测量方法（含三次踩坑修正）
+
+#### 6.2.1 计时：必须用 DWT，不能用 `HAL_GetTick()`
+
+🔴 **这是本项目踩得最深的一个坑**。
+
+`uwTick` 的递增写在 **TIM6 中断**里（`main.c` 的 `HAL_TIM_PeriodElapsedCallback()`）。
+而在 `App_Init()` 里，`BSP_KEY_Init()` 会调 `xQueueCreateStatic()` —— 一旦在调度器
+启动前调用了 FreeRTOS API，**中断就被故意关闭，直到第一个任务运行才恢复**。
+
+后果：此后 `HAL_GetTick()` 返回值**永远不变**，所有基于它的超时判断恒为假。
+
+初版就死在这里：串口只打出两行 `[FPS] ...`，然后卡在第一个模式几分钟不退出。
+
+**修法**：改用 `DWT->CYCCNT`（Cortex-M4 内核自带的周期计数器，**不依赖任何中断**）：
 
 ```c
-// 在 flush 回调或帧循环末尾
-static uint32_t t_last = 0, frames = 0;
-uint32_t now = HAL_GetTick();
-frames++;
-if (now - t_last >= 1000) {
-    log_info("fps=%lu", frames * 1000 / (now - t_last));
-    frames = 0; t_last = now;
+CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+DWT->CYCCNT = 0U;
+DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+```
+
+`FPS_Probe_RunAll()` 开头会自检并打印实际用的时基：
+
+```
+[FPS] timebase: DWT CYCCNT
+[FPS] uwTick FROZEN (IRQ off before scheduler) -> DWT used
+```
+
+第二行是**正常现象**，不是错误。看到它说明我们确实处在「中断已关」的阶段，
+DWT 兜住了。
+
+#### 6.2.2 DWT 是 32 位，25.6 秒回绕
+
+168MHz 下 `CYCCNT` 每 **25.6 秒**回绕一次。10 秒窗口看似安全，但 DMA2D 单帧只要
+1.06ms，10 秒能跑 7562 帧，**必然跨过回绕点**。
+
+初版直接 `t_now - t_start` 赋给 `uint32_t`，溢出成 `4294946793ms`，fps 算成 0.0。
+
+**修法**：`fps_now_us()` 返回 **64 位微秒**，内部展开回绕：
+
+```c
+static uint32_t s_last_cnt; static uint64_t s_high;
+if (now < s_last_cnt) { s_high += (1ULL << 32); }   /* 低 32 位翻圈 */
+s_last_cnt = now;
+return (s_high + now) / (SystemCoreClock / 1000000U);
+```
+
+顺带好处：精度从 1ms 提到 **1μs**。
+
+#### 6.2.3 三段硬超时保护
+
+| 保护 | 位置 | 作用 |
+|---|---|---|
+| `FPS_VSYNC_TIMEOUT_MS = 50` | `FPS_Probe_WaitVSync` | VSYNC 不来时不会死等（65Hz 一帧 15.4ms，留 3 倍） |
+| `FPS_HARD_TIMEOUT_MS = 5000` | `fps_measure` | 窗口跑完后 5 秒还不退出就 `abort` |
+| `fps_tick_alive()` 空转上限 | 自检 | 探测 `uwTick` 时本身也不会死循环 |
+
+中止时结果标记 `abort = 1`，串口打 `!! ABORT(not reliable)`，
+**且不做丢头尾的按比例折算**——样本本就不可信，原样报出来更诚实。
+
+#### 6.2.4 统计口径
+
+跑满 **10 秒**，丢掉**头 1 秒**（暖机）和**尾 1 秒**，取中间 **8 秒**。
+
+帧数按比例折算：`res->frames = frames * keep / total`，误差 < 1 帧。
+
+> 为什么不测 1 秒：`HAL_GetTick()` 精度只有 1ms，1 秒窗口误差可达 0.1%。
+> 换成 DWT 后其实短窗口也能测，但 10 秒能覆盖 SDRAM 行预充、分支预测的稳定过程，
+> 且单次跑完不易受偶发中断干扰。
+
+#### 6.2.5 VSYNC 怎么等（STM32F429 没有 VSYNC 标志）
+
+🔴 **常见误解**：以为 `LTDC->CDSR` 有 VSYNC 标志位。
+
+实际 `LTDC_CDSR` 只有 4 位，**全是"当前状态"不是"事件"**：
+
+```c
+LTDC_CDSR_VDES     /* 垂直数据使能状态（正在显示区） */
+LTDC_CDSR_HDES     /* 水平数据使能状态 */
+LTDC_CDSR_VSYNCS   /* 垂直同步状态（正处在 VSYNC 脉冲内） */
+LTDC_CDSR_HSYNCS   /* 水平同步状态 */
+```
+
+`LTDC_ISR` 只有 `LIF / FUIF / TERRIF / RRIF` 四种，**没有 VSYNC 中断标志**。
+
+**实际做法**：轮询 `LTDC->CPSR.CYPOS`（当前扫描行号，0~328）的**回绕沿**：
+
+```c
+uint16_t prev = LTDC->CPSR & LTDC_CPSR_CYPOS_Msk;
+while (未超时) {
+    uint16_t now = LTDC->CPSR & LTDC_CPSR_CYPOS_Msk;
+    if (now < prev) return 1;    /* 行号由大变小 = 跨过帧边界 */
+    prev = now;
 }
 ```
 
-> **测量口径**：连续统计 10 秒，取中间 8 秒的平均值（丢掉开头和结尾）。单次 `HAL_GetTick()` 差值精度只有 1ms，测 1 秒不够准。
+一帧 329 行，回绕必然发生且只发生一次。这是忙等，但测量期间无所谓。
 
-### 6.3 结果表（测完填进来）
+#### 6.2.6 双缓冲切换：必须用 `_NoReload` + VBR
 
-| 场景 | 全屏刷 | 局部刷 (64×64) | 备注 |
-|---|---|---|---|
-| A. CPU 单缓冲 | | | 基准线 |
-| B. CPU 双缓冲 | | | |
-| C. DMA2D 双缓冲 | | | |
-| D. LVGL 局部 | | | |
-
-**经验值参考**（不同板/版本会有差异，以你实测为准）：
-
-- 240×320 RGB565 全屏 CPU 直写：约 15–25 fps
-- 全屏 DMA2D 填充：约 40–60 fps
-- 只刷 1/10 面积的局部刷新：轻松 60+ fps
-
-**结论会指导后面三个项目**：
-- 全屏动画 → 只能做到 30fps 左右（P1 姿态仪的 3D 渲染要按这个预算设计）
-- 局部更新 → 60fps 可期（P2 游戏机、P4 示波器都用局部刷新）
-
-### 6.4 带宽账（理解为什么慢）
-
-```
-一路 LTDC 连续读显存：240 × 320 × 2B × 60Hz = 9.2 MB/s
-一路 DMA2D 写入显存：                         9.2 MB/s
-两路并发                                      18.4 MB/s
-SDRAM 理论带宽（16bit @ 84MHz）            = 168 MB/s
+```c
+(void)HAL_LTDC_SetAddress_NoReload(&hltdc, new_fb, 0U);
+__HAL_LTDC_VERTICAL_BLANKING_RELOAD_CONFIG(&hltdc);   /* VBR，落在下个 VBlank */
 ```
 
-> **带宽怎么算的**：数据宽度 16 bit = 2 字节，时钟 84MHz（168MHz 的 HCLK/2）。
-> 2 × 84,000,000 = **168 MB/s**。
-> ⚠️ 常见错误是乘 2 得出 360MB/s——那是把"16bit 转成 2 字节"和"双沿传输"搞混了。SDR SDRAM 是**单沿**，没有 DDR 的双倍速率。
+🔴 不能用普通的 `HAL_LTDC_SetAddress()` —— 它是**立即重载**，会在扫描中途换帧，
+造成上半屏旧图、下半屏新图的撕裂。
 
-理论带宽绰绰有余（18.4 / 168 = 11%），但**实际必须交替访问**：LTDC 是最高优先级（否则屏幕出画面），DMA2D 要排队。加上 SDRAM 行命中率、刷新开销，实际可用带宽可能只剩 40–50%。这就是实测 fps 远低于理论的原因。
+---
+
+### 6.3 实测结果（2026-11-02，本板）
+
+**硬件**：STM32F429ZIT6 @ 168MHz，IS42S16400J SDRAM @ 84MHz，
+ILI9341 240×320 RGB565，LTDC 像素时钟 6.00MHz，刷新 **65.1 Hz**。
+
+| 模式 | frames | 有效窗口 | 帧率 | 单帧耗时 | 备注 |
+|---|---:|---:|---:|---:|---|
+| CPU single | 706 | 8006 ms | **88.1 fps** | **11.35 ms** | 76800 次 `volatile` 写 |
+| CPU double | 523 | 8011 ms | **65.2 fps** | 15.33 ms | 🔴 卡在刷新率 |
+| DMA2D single | 7562 | 8000 ms | **945.2 fps** | **1.058 ms** | 一次 `Start` 填满屏 |
+| DMA2D double | 523 | 8001 ms | **65.3 fps** | 15.31 ms | 🔴 卡在刷新率 |
+| DMA2D 20blk | 6668 | 8000 ms | **833.5 fps** | **1.200 ms** | 20 次调用填满屏 |
+| DMA2D 10% | 58422 | 8000 ms | **7302.7 fps** | **0.137 ms** | 一块 24×320 |
+
+#### 单次调用开销拆分（C 项）
+
+| 面积 | Init | Start | Poll（搬运） | 合计 |
+|---|---:|---:|---:|---:|
+| 64×64（4096 px） | 2.1 μs | 2.7 μs | **59.6 μs** | 64.4 μs |
+| 240×320（76800 px） | 2.1 μs | 2.7 μs | **1051.7 μs** | 1056.5 μs |
+
+**关键读法**：
+- `Init + Start = 4.8 μs` 是**固定开销**，与面积无关
+- `Poll` 才是真实搬运时间，**与面积严格线性**
+- 每像素搬运时间：64×64 → **14.5 ns/px**；240×320 → **13.7 ns/px**（差 6%，属正常波动）
+
+---
+
+### 6.4 结论（这四条直接约束 P1/P2/P4 的设计）
+
+#### 结论 1：🔴 双缓冲天花板 = 65 Hz，不可超越
+
+```
+CPU double   65.2 fps
+DMA2D double 65.3 fps
+```
+
+两条**完全不同**的渲染路径（CPU 逐像素 vs DMA2D 硬件搬运）撞到同一个数字，
+只能是**屏在限制**：每帧必须等一次 VSYNC，而 VSYNC 就是 65.1Hz。
+
+> **P1 的 3D 立方体、P2 的游戏机，预算都按 65fps 算。**
+> 想更快只有两条路：改 LTDC 时序提刷新率（要重新验屏），或降分辨率。
+
+#### 结论 2：DMA2D 比 CPU 快 10.7 倍
+
+| | 单帧 | 比值 |
+|---|---:|---:|
+| CPU single 全屏 | 11.35 ms | 1× |
+| DMA2D single 全屏 | **1.058 ms** | **10.7×** |
+
+全屏动画**必须走 DMA2D**。CPU 直写只在极小块（画一个点、一个小方块）时有优势，
+因为 DMA2D 启动一次要 4.8μs 固定开销。
+
+实测带宽：153600 B ÷ 1051.7 μs = **146 MB/s**，达到理论 168 MB/s 的 **87%**。
+
+#### 结论 3：🔴 局部刷新要横向长条，不要方块
+
+这是本次最有价值的意外发现。DMA2D 的速率**不是面积决定，是行连续度决定**：
+
+| 面积 | 每像素 | 等效带宽 |
+|---|---:|---:|
+| 64×64 方块 | 14.5 ns/px | **8.2 MB/s** |
+| 240×320 全屏 | 13.7 ns/px | **146 MB/s** |
+
+**同样的每像素开销，但等效带宽差 18 倍** —— 因为 `OutputOffset`：
+
+```c
+hdma2d.Init.OutputOffset = (BSP_LCD_WIDTH - w);   /* 64 宽 → 每行跳 176 像素 */
+```
+
+DMA2D 每写完 64 像素就跳 176 像素，**频繁打断 SDRAM 的行激活**，
+每次都要重新开行，行命中率暴跌。全屏写是纯连续访问，行命中率接近 100%。
+
+> **P2 游戏机、P4 示波器的局部刷新，优先用横向长条**
+> （如 `240×64`）而不是方块（`64×64`）。
+> 同等面积下，长条的 SDRAM 效率高一个数量级。
+>
+> 📌 这条结论目前是**由数据间接推出**的，还缺一个直接验证
+> （见 6.5 待办）。如果 `240×64` 的每像素时间显著低于 14.5 ns，
+> 假设成立；如果一样，说明我的归因错了。
+
+#### 结论 4：分块调用有固定开销，块数越多越亏
+
+```
+DMA2D single (1 次调用)  : 1056.5 μs
+DMA2D 20blk  (20 次调用): 1200.0 μs
+差值 143.5 μs ÷ 20 块   = 7.2 μs/块   ≈ Init(2.1) + Start(2.7) + 循环开销
+```
+
+**分块本身不省钱，只是必要的功能需求**（局部刷新不可能一次填满屏）。
+设计 UI 时块数要尽量少、块要尽量大。
+
+---
+
+### 6.5 待办与已知局限
+
+| 项 | 说明 | 优先级 |
+|---|---|---|
+| **`240×64` 横向长条实测** | 直接验证结论 3 的行命中率假设 | 🟡 中 |
+| **LVGL 局部刷新（D 项）** | 要等 B0.7 移植完才能测 | 🟡 中 |
+| **带计算量的渲染** | 当前全是纯色，测不出 shader/纹理开销 | 🟢 低（P1 时补） |
+| **DMA2D 中断 + 双流水** | 当前 `PollForTransfer` 是忙等，理论上可与 CPU 并行 | 🟢 低（P2 若卡顿再考虑） |
+
+**`FPS_Probe_MeasureDma2dOverhead()` 的实现注意事项**：
+它**刻意绕开了 `BSP_LCD_FillRectTo()`**（因为那个函数把三段包在一起拆不开），
+直接调 HAL 并复制配置逻辑。**这是双份配置**，若 `bsp_lcd.c` 改了 DMA2D 参数
+（比如加 `AlphaMode`、改 `OutputOffset` 算法），这里要同步改。
+
+---
+
+### 6.6 怎么用
+
+```c
+/* App/Src/app_main.c */
+#define APP_FPS_PROBE   1       /* 打开，上电跑一遍，约 70 秒 */
+```
+
+或者单独调用：
+
+```c
+FPS_Probe_RunAll();                                  /* 全套 7 项 */
+FPS_ProbeResult_t r = FPS_Probe_Run(FPS_MODE_DMA2D_SINGLE);   /* 单项 */
+FPS_Probe_MeasureDma2dOverhead(240, 64, 500);         /* 只测开销拆分 */
+uint8_t ok = FPS_Probe_WaitVSync(50);                 /* P1 可直接复用等帧 */
+uint32_t hz = FPS_Probe_GetRefreshHz();               /* 65 */
+```
+
+**`FPS_Probe_WaitVSync()` 是给 P1/P2 复用的公共接口**，不是测试专用。
+`FPS_Probe_GetRefreshHz()` 返回的 65Hz 可以用来算帧预算（15.38ms）。
 
 ---
 

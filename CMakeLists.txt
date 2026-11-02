@@ -82,7 +82,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/ili9341/src/ili9341.c
 
     # ---- BSP 工具层 ----
-    # ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Framework/Src/fps_probe.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Framework/Src/fps_probe.c
 )
 
 # =============================================================================

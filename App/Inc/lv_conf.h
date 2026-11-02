@@ -13,12 +13,11 @@
   *   lv_conf_template.h 整段包在 `#if 0` 里，只能复制改写，不能直接 include。
   *
   * 【与模板的差异一览】（改过的每一行都在这）
-  *   LV_MEM_SIZE        48KB  → 64KB（临时）  64KB 内部 SRAM 够放，验证期用
-  *   LV_MEM_ADR         0     → 0（临时）     原计划 0xD0200000（SDRAM），
-  *                                            因首次上板 HardFault 先退回内部 SRAM
+  *   LV_MEM_SIZE        48KB  → 512KB      用 SDRAM（已实测 512KB 区间可靠）
+  *   LV_MEM_ADR         0     → 0xD0200000 指定到 SDRAM，避开 FB0/FB1
   *   LV_DISP_DEF_REFR   30ms  → 16ms       ≈60Hz，实测 10% 面积刷新只要 105µs
   *   LV_TICK_CUSTOM     0     → 1          直接读 FreeRTOS tick，零成本
-  *   LV_USE_GPU_STM32_DMA2D 0 → 0          暂保持关闭，先跑通软件渲染
+  *   LV_USE_GPU_STM32_DMA2D 0 → 1          矩形填充/混合交给 DMA2D
   *   LV_USE_LOG         0     → 0          保持关闭（串口日志够用，省 4KB flash）
   *
   * 【刻意保持默认的项】
@@ -63,23 +62,26 @@
 #define LV_MEM_CUSTOM               0
 
 #if LV_MEM_CUSTOM == 0
-    /** @brief 64KB。冒烟测试只用到 2~3KB，64KB 留足余量且内部 SRAM 够放 */
-    #define LV_MEM_SIZE             (64U * 1024U)
+    /** @brief 512KB。控件树 + 样式 + 字模缓存都在这里，P1 的 chart 也够 */
+    #define LV_MEM_SIZE             (512U * 1024U)
 
     /**
-      * @brief 内存池地址：0 = 用 LVGL 内部静态数组（放内部 SRAM）
-      * @note  🔴 临时验证用：B0.7 首次上板在 SDRAM 池 0xD0200000 上 HardFault，
-      *        先退回内部 SRAM 排除"SDRAM 内存池"这个可疑点。
-      *        确认根因后应改回 0xD0200000UL（SDRAM 池，地址规划见下）：
+      * @brief 内存池地址：SDRAM 偏移 2MB 处
+      * @note  地址规划（BSP/u429_disco_01/Inc/bsp_sdram.h）：
       *          0xD0000000  FB0      153,600 B  (0x25800)
       *          0xD0025800  FB1      153,600 B
       *          0xD004B000  ~ 0xD0200000  空闲 1.7MB
-      *          0xD0200000  LVGL 池  524,288 B
+      *          0xD0200000  LVGL 池  524,288 B  ← 本项
       *          0xD0280000  ~ 0xD0800000  空闲 5.5MB（P1 离屏/第二池）
+      *
+      *        已实测验证（2026-11-02，BSP_SDRAM_TestRange）：
+      *          4 种图案 × 512KB 整段写读比对全部通过，这段内存可靠。
+      *          ⚠️ 当时的 HardFault 与此池无关，根因是 UI 任务栈 2080 B 不够。
+      *
       *        ⚠️ LVGL 池必须远离两个 FB：DMA2D 写 FB 时不会检查边界，
       *           池若紧贴 FB1，一次越界填充就会把 LVGL 堆踩烂。
       */
-    #define LV_MEM_ADR              0
+    #define LV_MEM_ADR              0xD0200000UL
 
     #if LV_MEM_ADR == 0
         #undef LV_MEM_POOL_INCLUDE
@@ -160,12 +162,13 @@
 
 /**
   * @brief 让 LVGL 内部绘制（矩形填充、颜色混合、图像拷贝）也走 DMA2D
-  * @note  ⚠️ 当前**关闭**（2026-11-02）。B0.7 首次上板排查 HardFault 时
-  *        一并关掉，先确保软件渲染路径干净。根因最终定位为 UI 任务栈溢出
-  *        （2080 B 不够，已加到 4096 B），与 DMA2D 无关。
-  *        界面稳定后可以打开复测帧率收益，但要注意：
+  * @note  实测依据：DMA2D 比 CPU 循环快 10.7 倍（1.058ms vs 11.35ms，全屏，
+  *        见 docs/projects/B0-bsp.md §6）。
   *
-  *  🔴 与本工程 bsp_lcd.c 的关系（开的时候必须知道）：
+  *  🔴 B0.7 排查 HardFault 时曾临时关闭（2026-11-02），最终确认根因是
+  *     UI 任务栈溢出、与本模块无关，故恢复为 1。
+  *
+  *  🔴 与本工程 bsp_lcd.c 的关系（不冲突，但要知道）：
   *     ① 两者都是**同步阻塞**用法（LVGL 内部 while(DMA2D->CR & START)），
   *        不存在"谁在后台跑"的问题，天然不会交叉；
   *     ② bsp_lcd.c 用 HAL_DMA2D_Init/Start，LVGL 直接写寄存器（不用 HAL）。
@@ -176,7 +179,7 @@
   *     ③ F429 **没有 D-Cache**，LVGL 里的 clean_cache 是空操作，无副作用。
   *        （别照抄 H7 的代码加 cache 维护，那是多余的。）
   */
-#define LV_USE_GPU_STM32_DMA2D      0
+#define LV_USE_GPU_STM32_DMA2D      1
 #if LV_USE_GPU_STM32_DMA2D
     /**
       * @brief CMSIS 头。⚠️ 必须带引号，模板里是空的，漏填直接编译报错

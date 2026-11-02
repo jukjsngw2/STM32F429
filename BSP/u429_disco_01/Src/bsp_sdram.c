@@ -347,4 +347,86 @@ uint8_t BSP_SDRAM_IsReady(void)
     return s_sdram_ready;
 }
 
+BSP_Status_t BSP_SDRAM_TestRange(uint32_t addr, uint32_t len,
+                                 BSP_SDRAM_TestResult_t *result)
+{
+    volatile uint32_t *base;
+    uint32_t words;
+    uint32_t i;
+    uint32_t p;
+    uint32_t expect;
+    uint32_t rd;
+
+    /* 参数校验：越界会让本函数踩到池外的数据，比不测更危险 */
+    if ((len == 0U) || ((len % 4U) != 0U) || ((addr % 4U) != 0U))
+    {
+        return BSP_ERR_PARAM;
+    }
+    if ((addr < BSP_SDRAM_BASE_ADDR) ||
+        ((addr - BSP_SDRAM_BASE_ADDR) + len > BSP_SDRAM_SIZE_BYTES))
+    {
+        return BSP_ERR_PARAM;
+    }
+    if (s_sdram_ready == 0U)
+    {
+        return BSP_ERR_NOT_INIT;
+    }
+
+    if (result != NULL)
+    {
+        result->data_ok    = 1U;
+        result->addr_ok    = 1U;      /* 本函数不测地址线，恒报通过 */
+        result->pattern_ok = 1U;
+        result->fail_addr  = 0U;
+        result->expected   = 0U;
+        result->actual     = 0U;
+    }
+
+    base  = (volatile uint32_t *)addr;
+    words = len / 4U;
+
+    /* 三种图案足够覆盖：全 0 查卡死为 0、全 1 查卡死为 1、
+     * 0x55555555 查偶数位、0xAAAAAAAA 查奇数位（粘位必暴露） */
+    {
+        static const uint32_t kPattern[4] =
+        {
+            0x00000000UL, 0xFFFFFFFFUL, 0x55555555UL, 0xAAAAAAAAUL
+        };
+
+        for (p = 0U; p < 4U; p++)
+        {
+            expect = kPattern[p];
+
+            for (i = 0U; i < words; i++)
+            {
+                base[i] = expect;
+            }
+
+            for (i = 0U; i < words; i++)
+            {
+                rd = base[i];
+                if (rd != expect)
+                {
+                    if (result != NULL)
+                    {
+                        result->data_ok    = 0U;
+                        result->pattern_ok = 0U;
+                        result->fail_addr  = addr + (i * 4U);
+                        result->expected   = expect;
+                        result->actual     = rd;
+                    }
+                    BSP_LOG("SDRAM range FAIL: pattern=0x%08lX @0x%08lX "
+                            "expect=0x%08lX got=0x%08lX",
+                            (unsigned long)expect,
+                            (unsigned long)(addr + (i * 4U)),
+                            (unsigned long)expect, (unsigned long)rd);
+                    return BSP_ERR_VERIFY;
+                }
+            }
+        }
+    }
+
+    return BSP_OK;
+}
+
 /************************ (C) COPYRIGHT *****END OF FILE****/

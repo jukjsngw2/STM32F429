@@ -87,8 +87,33 @@ static const AppBspInitItem_t s_bsp_init_table[] =
   * @brief 是否在上电时跑 SDRAM 全片自测
   * @note  B0.3 已在实物上验证通过，故默认关闭，免得每次上电多等两三秒。
   *        怀疑 SDRAM 出问题时临时改回 1。
+  *
+  *        🔴 打开前必须知道：它写满全部 8MB，而 s_bsp_init_table 里
+  *           BSP_LCD_Init 排在 BSP_SDRAM_Init 之后 —— 也就是说跑自测时
+  *           LTDC 已经在扫描 FB0 了。全片自测会把正在显示的帧缓冲冲掉，
+  *           屏幕闪花屏 2~3 秒。不致命，但会吓一跳。
+  *           只想验证某个区间（如 LVGL 内存池）请用下面的 APP_SDRAM_POOL_TEST。
   */
 #define APP_SDRAM_SELFTEST  0
+
+/**
+  * @brief 是否在上电时验证 LVGL 内存池区间（0xD0200000 起 512KB）
+  * @note  与全片自测的区别：只动那 512KB，不碰帧缓冲，屏幕不受影响，
+  *        耗时约 300ms。用途是回答"P1 阶段能否把 LVGL 池放回 SDRAM"。
+  *
+  *        ✅ 2026-11-02 已验证通过：4 种图案 × 512KB 全部读写正确，
+  *           随即把 LV_MEM_ADR 改回 0xD0200000、LV_MEM_SIZE 改回 512KB。
+  *           默认关闭。以后再怀疑 SDRAM 池（界面随机乱码、控件分配失败）
+  *           时临时改回 1，比跑全片自测快且不影响屏幕。
+  *
+  *        ⚠️ 打开时必须在 App_LVGL_Init() **之前**跑：它会覆盖池内容。
+  *           当前顺序已满足（测试块在 app_bsp_init_all 之后、LVGL 之前）。
+  */
+#define APP_SDRAM_POOL_TEST  0
+
+/** @brief LVGL 内存池的规划地址与大小（与 lv_conf.h 的 LV_MEM_ADR/SIZE 对应） */
+#define APP_LVGL_POOL_ADDR   0xD0200000UL
+#define APP_LVGL_POOL_SIZE   (512UL * 1024UL)
 
 /**
   * @brief 是否在上电时跑帧率基准（G2 判据）
@@ -249,6 +274,32 @@ App_Status_t App_Init(void)
         BSP_SDRAM_TestResult_t sdram_ret;
 
         (void)BSP_SDRAM_SelfTest(&sdram_ret);
+    }
+#endif
+
+#if APP_SDRAM_POOL_TEST
+    {
+        BSP_SDRAM_TestResult_t pool_ret;
+        BSP_Status_t t0_ret;
+
+        printf("[APP] SDRAM pool test: 0x%08lX + %lu KB\r\n",
+               (unsigned long)APP_LVGL_POOL_ADDR,
+               (unsigned long)(APP_LVGL_POOL_SIZE / 1024UL));
+
+        t0_ret = BSP_SDRAM_TestRange(APP_LVGL_POOL_ADDR, APP_LVGL_POOL_SIZE,
+                                     &pool_ret);
+        if (t0_ret == BSP_OK)
+        {
+            printf("[APP] SDRAM pool: OK (4 patterns x %lu KB)\r\n",
+                   (unsigned long)(APP_LVGL_POOL_SIZE / 1024UL));
+        }
+        else
+        {
+            printf("[APP] SDRAM pool: FAIL @0x%08lX expect=0x%08lX got=0x%08lX\r\n",
+                   (unsigned long)pool_ret.fail_addr,
+                   (unsigned long)pool_ret.expected,
+                   (unsigned long)pool_ret.actual);
+        }
     }
 #endif
 

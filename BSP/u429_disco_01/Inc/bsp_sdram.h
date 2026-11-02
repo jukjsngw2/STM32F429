@@ -83,6 +83,29 @@ BSP_Status_t BSP_SDRAM_Init(void);
 BSP_Status_t BSP_SDRAM_SelfTest(BSP_SDRAM_TestResult_t *result);
 
 /**
+  * @brief  只测指定区间的读写完整性（不做地址线走位，不碰区间外）
+  * @param  addr  起始地址，必须 4 字节对齐且在 SDRAM 范围内
+  * @param  len   字节数，必须是 4 的倍数
+  * @param  result 输出结果，可为 NULL（此时只返回状态码）
+  * @retval BSP_OK 全通过 / BSP_ERR_VERIFY 有错 / BSP_ERR_PARAM 参数越界
+  *
+  * @note   与 BSP_SDRAM_SelfTest() 的分工：
+  *           全片自测会写满 8MB，必须在 BSP_LCD_Init 之前跑，否则冲掉帧缓冲；
+  *           本函数只动给定区间，可以在**任何时候**调用 —— 用于验证
+  *           "某块特定的池（如 LVGL 的 0xD0200000 + 512KB）能不能可靠读写"。
+  *
+  * @note   ⚠️ 会覆盖该区间原有内容。测 LVGL 池必须在 lv_init() 之前，
+  *         或者接受池内容被清掉（LVGL 会重新初始化分配器，实际无影响）。
+  *
+  * @note   测试内容：3 种图案（0x00000000 / 0xFFFFFFFF / 0x55555555 与
+  *         0xAAAAAAAA 交替）整段写入再整段读回比对。能查出粘位、断线、
+  *         以及该地址段是否被 FMC 正确映射。
+  *         不做"走 1"地址线测试 —— 那需要跨更大范围写标记，会越界。
+  */
+BSP_Status_t BSP_SDRAM_TestRange(uint32_t addr, uint32_t len,
+                                 BSP_SDRAM_TestResult_t *result);
+
+/**
   * @brief  查询 SDRAM 是否已完成上电初始化
   * @retval 1 = 已就绪可以读写；0 = 未初始化
   * @note   给其他 BSP 模块做前置依赖检查用。比如 BSP_LCD_Init() 会先问一句，

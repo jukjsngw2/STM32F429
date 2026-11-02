@@ -61,9 +61,11 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # ---- App：应用层 ----
     # app_main.c        初始化编排 + 启动前自检 + 故障停机灯效
     # app_tasks.c       RTOS 任务划分、任务体、按键动作
+    # app_touch_cal.c   触摸屏四点交互校准（按 B1 上电进入）
     # app_retarget.c    printf → VCP 重定向
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_main.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_tasks.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_touch_cal.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_retarget.c
 
     # ---- BSP 板级：绑本板引脚的部分 ----
@@ -72,6 +74,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_key.c
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_sdram.c
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_lcd.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_touch.c
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_gyro.c
 
     # ---- BSP 芯片级：与引脚无关的器件驱动 ----

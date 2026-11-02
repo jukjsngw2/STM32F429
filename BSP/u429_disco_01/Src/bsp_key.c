@@ -4,25 +4,11 @@
   * @brief   板载按键 B1（PA0）—— EXTI 唤醒 + 任务侧 20ms 采样消抖 + 静态队列。
   ******************************************************************************
   *
-  * 【数据流】
-  *   EXTI 双沿中断 → 清标志 → portYIELD_FROM_ISR 叫醒任务（就这 3 步）
-  *        │
-  *        ▼
-  *   任务在 BSP_KEY_WaitEvent() 里每 2ms 采样一次：
-  *   电平变了吗？→ 变了就重置计时 → 稳够 20ms？→ 和上次确认值不同？
-  *        │
-  *        ▼  是 → 确认"按下"，压一个事件进队列 → WaitEvent 返回
-  *
-  * 【为什么中断只负责叫醒，不做判断】
-  *   B1 是 active-high，松手是下降沿。如果状态推进依赖"中断来过了"
-  *   （旧版 if (pending == 0) return;），一旦某次边沿被丢掉，
-  *   状态就永久卡死 —— 这正是"按一下就失效"的根因。
-  *   现在中断开不开只影响响应快慢，不影响正确性。
-  *
-  * 【电路：高电平有效】 详见 bsp_key.h 的 BSP_KEY_LEVEL_PRESSED
-  *
   * @attention 本文件属于 BSP 层，CubeMX 不会碰它。
   *
+  * 🔴 中断只负责叫醒，不参与判断：B1 是 active-high，松手是下降沿。若状态推进
+  *    依赖"中断来过了"，一旦某个边沿被丢掉状态就永久卡死 —— 这正是"按一下就
+  *    失效"的根因。现在中断只影响响应快慢，不影响正确性。
   ******************************************************************************
   */
 
@@ -68,12 +54,8 @@ static uint8_t key_read_raw(BSP_KEY_Id_t id)
 /**
   * @brief  采样一次并推进状态机（必须在任务上下文调用）
   * @retval 1 = 本次确认了"按下"事件；0 = 无事件
-  * @note   算法与经典写法一致：电平变化就重置计时，
-  *         稳定超过 BSP_KEY_DEBOUNCE_MS 才认账。
-  *
-  *         ⚠️ 不能加"有边沿才推进"的门槛（旧版 if (pending == 0) return）。
-  *         松手是下降沿，单上升沿配置下根本没有中断可等，
-  *         一加就永久卡在"已按下"。
+  * @note   ⚠️ 不能加"有边沿才推进"的门槛：松手是下降沿，单上升沿配置下
+  *         根本没有中断可等，一加就永久卡在"已按下"。
   */
 static uint8_t key_settle(BSP_KEY_Id_t id)
 {
@@ -116,9 +98,7 @@ BSP_Status_t BSP_KEY_Init(void)
     /* ① 清状态。stable 一律从 0 起：上电没按键就是松开态 */
     ctx->last_raw    = 0U;
     ctx->stable      = 0U;
-    ctx->stable_tick = HAL_GetTick();
-
-    /* ② 建静态队列（重复 Init 只清空，不重建） */
+    ctx->stable_tick = HAL_GetTick();    /* ② 建静态队列（重复 Init 只清空，不重建） */
     if (s_queue == NULL)
     {
         s_queue = xQueueCreateStatic(BSP_KEY_QUEUE_SIZE, sizeof(uint8_t),
@@ -210,7 +190,6 @@ void BSP_KEY_EXTI_Handler(void)
 
     /* 叫醒任务去采样。不关中断、不读电平、不做判断。
      * 抖动期间多进几次也只是几条指令，代价可忽略。 */
-    portYIELD_FROM_ISR(pdTRUE);
-}
+    portYIELD_FROM_ISR(pdTRUE);}
 
 /************************ (C) COPYRIGHT *****END OF FILE****/

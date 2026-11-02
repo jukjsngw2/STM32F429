@@ -4,25 +4,20 @@
   * @brief   板载 LED（LD3 绿 PG13 / LD4 红 PG14）实现。
   ******************************************************************************
   *
-  * 【核心：active-low 的封装】
-  *   上层说 BSP_LED_ON，本层翻译成 GPIO_PIN_RESET（低电平）。
-  *   这个翻译只在这里发生一次。上层永远不用想"到底高低电平亮"。
-  *
   * @attention 本文件属于 BSP 层，CubeMX 不会碰它。
   *
+  * 【active-low 封装】上层说 BSP_LED_ON，本层翻译成 GPIO_PIN_RESET。
+  * 翻译只在这里发生一次，上层永远不用想"到底高低电平亮"。
   ******************************************************************************
   */
 
 /* Includes ------------------------------------------------------------------*/
 #include "bsp_led.h"
 
-/* Private define ------------------------------------------------------------*/
-
 /* Private function prototypes -----------------------------------------------*/
 
 /**
   * @brief  把 LED 编号转成引脚掩码
-  * @param  id  LED 编号
   * @retval 引脚掩码，编号非法时返回 0
   */
 static uint16_t led_pin_of(BSP_LED_Id_t id)
@@ -39,10 +34,8 @@ static uint16_t led_pin_of(BSP_LED_Id_t id)
 
 /**
   * @brief  初始化 LED
-  * @retval BSP_OK
-  * @note   引脚的"输出模式"已由 CubeMX 的 MX_GPIO_Init() 配好，
-  *         这里只把两个灯都置为熄灭，保证上电状态确定。
-  *         直接复用 BSP_LED_SetAll —— 电平翻译只在一处，不重复写第二遍。
+  * @note   引脚的输出模式已由 MX_GPIO_Init() 配好，这里只把两个灯置为熄灭，
+  *         保证上电状态确定。
   */
 BSP_Status_t BSP_LED_Init(void)
 {

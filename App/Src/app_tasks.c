@@ -4,29 +4,11 @@
   * @brief   App 任务函数体 + 静态创建。
   ******************************************************************************
   *
-  * 【划分】
-  *   任务的创建    → 本文件 App_TasksCreate()，由 freertos.c 的
-  *                   USER CODE BEGIN RTOS_THREADS 段调用
-  *   任务的参数    → App/Inc/app_tasks.h 的 APP_TASK_* 宏
-  *   任务的函数体  → 本文件
+  * 任务的创建 → App_TasksCreate()，由 freertos.c 的 USER CODE BEGIN RTOS_THREADS
+  * 段调用；参数在 app_tasks.h。⚠️ 不登记到 .ioc 任务表（CubeMX 私有格式，手改会坏）。
   *
-  *   ⚠️ 任务不登记在 .ioc 的任务表里（.ioc 是 CubeMX 私有格式，手改会坏）。
-  *
-  * 【为什么用静态分配】
-  *   CubeMX 给 defaultTask 的栈占掉 heap 的一大块，App 的两个任务走
-  *   xTaskCreateStatic 把 TCB 和栈放进 .bss，不抢 heap，创建也不会失败。
-  *
-  * 【两个任务的等待方式】
-  *   AppKeyTask   —— 阻塞在 FreeRTOS 队列上，平时 CPU 占用 0
-  *   AppHeartTask —— osDelay(100ms) 固定节拍 + 分频
-  *
-  *   心跳不分两个任务、也不用软件定时器：100ms 统一节拍 + 计数器最简单，
-  *   想改心跳/日志周期只改两个宏。软件定时器回调里 printf 会阻塞整个
-  *   服务任务，所以不用。
-  *
-  * 【按键动作为什么直接写在本文件】
-  *   目前只有"翻红灯 + 打印"两个动作，单开一个模块是过度设计。
-  *   等动作多到需要独立管理（进菜单、长按、双击）时再拆。
+  * 静态分配的理由：CubeMX 给 defaultTask 的栈占掉 heap 一大块，App 的任务走
+  * xTaskCreateStatic 把 TCB 和栈放进 .bss，不抢 heap，创建也不会失败。
   *
   * @attention 本文件属于 App 层，CubeMX 不会重新生成它。
   *
@@ -36,13 +18,17 @@
 /* Includes ------------------------------------------------------------------*/
 #include <stdio.h>
 #include "app_tasks.h"
+#include "app_retarget.h"       /* APP_Printf —— 带锁的 printf */
 #include "bsp_key.h"
 #include "bsp_led.h"
+#include "bsp_lcd.h"
+#include "bsp_touch.h"
 #include "cmsis_os.h"
 
-/* 任务句柄。CubeMX 只保留 defaultTaskHandle，这两个归 App 层 */
+/* 任务句柄。CubeMX 只保留 defaultTaskHandle，这三个归 App 层 */
 osThreadId AppKeyTaskHandle   = NULL;
 osThreadId AppHeartTaskHandle = NULL;
+osThreadId AppTouchTaskHandle = NULL;
 
 /* Private define ------------------------------------------------------------*/
 
@@ -52,19 +38,32 @@ osThreadId AppHeartTaskHandle = NULL;
 #define HEARTBEAT_TICKS         (APP_HEARTBEAT_MS / HEART_TICK_MS)  /* 5 → 500ms */
 #define ALIVE_TICKS             (APP_ALIVE_LOG_MS / HEART_TICK_MS)  /* 100 → 10s */
 
+/**
+  * @brief 触摸指示方块的边长（像素）
+  * @note  取奇数 9 是为了让触点落在方块正中心（-4 ~ +4）。
+  */
+#define TOUCH_MARK_SIZE         9U
+
+/** @brief 触摸指示方块颜色 */
+#define TOUCH_MARK_COLOR        BSP_COLOR_YELLOW
+
 /* Private variables ---------------------------------------------------------*/
 
 /** @brief 静态 TCB 与栈（放 .bss，不消耗 heap） */
 static StaticTask_t s_key_tcb;
 static StaticTask_t s_heart_tcb;
+static StaticTask_t s_touch_tcb;
 
 static StackType_t  s_key_stack[APP_TASK_STACK_KEY_WORDS];
 static StackType_t  s_heart_stack[APP_TASK_STACK_HEART_WORDS];
+static StackType_t  s_touch_stack[APP_TASK_STACK_TOUCH_WORDS];
 
 /* Private function prototypes -----------------------------------------------*/
 
 static uint8_t app_task_is_ready(osThreadId id, const char *name);
 static void    app_key_on_press(void);
+static void    app_touch_draw_mark(uint16_t x, uint16_t y);
+static void    app_touch_erase_mark(uint16_t x, uint16_t y);
 
 /* Exported functions --------------------------------------------------------*/
 
@@ -76,19 +75,129 @@ void StartAppKeyTask(void const *argument)
 {
     (void)argument;
 
-    printf("[TASK] %s started (prio %u, stack %u B)\r\n",
+    APP_Printf("[TASK] %s started (prio %u, stack %u B)\r\n",
            APP_TASK_NAME_KEY,
            (unsigned)APP_TASK_PRIO_KEY,
            (unsigned)APP_TASK_STACK_KEY_BYTES);
 
     for (;;)
     {
-        /* 永久阻塞：没有按键时本任务不占 CPU。
-         * 内部每 BSP_KEY_POLL_MS(2ms) 醒一次做消抖采样，感知不到延迟。 */
+        /* 永久阻塞：没按键时本任务不占 CPU。内部每 2ms 醒一次做消抖采样。 */
         if (BSP_KEY_WaitEvent(BSP_KEY_B1, 0xFFFFFFFFU) != BSP_KEY_EVENT_NONE)
         {
             app_key_on_press();
         }
+    }
+}
+
+/**
+  * @brief  触摸任务：EXTI 信号量唤醒 → 读点 → 在触点上画方块
+  *
+  * @note   🔴 按住期间靠 osDelay 轮询而非信号量驱动：手指按住不动时
+  *         STMPE811 不产生新边沿（PA15 是边沿输出），只等信号量会
+  *         "按住不动就再也不刷新"。松开后回到等信号量的零开销状态。
+  *
+  * @note   ⚠️ `BSP_Touch_Read()` 不可重入（内部有 static last_x/last_y），
+  *         所以**只能这一个任务调**。将来 LVGL 也要读触摸时，应由本任务
+  *         把坐标塞给 LVGL 的输入设备回调，而不是各读各的。
+  */
+void StartAppTouchTask(void const *argument)
+{
+    BSP_Touch_State_t ts;
+    uint16_t mark_x = 0U;
+    uint16_t mark_y = 0U;
+    uint8_t  drawn  = 0U;
+    uint32_t move_cnt = 0U;      /* 位置变化的次数，日志"画了几次" */
+    uint32_t read_cnt = 0U;      /* 读到点的次数，用于误唤醒判定 */
+
+    (void)argument;
+
+    APP_Printf("[TASK] %s started (prio %u, stack %u B)\r\n",
+           APP_TASK_NAME_TOUCH,
+           (unsigned)APP_TASK_PRIO_TOUCH,
+           (unsigned)APP_TASK_STACK_TOUCH_BYTES);
+
+    for (;;)
+    {
+        if (BSP_Touch_WaitEvent(0xFFFFFFFFU) == 0U)
+        {
+            continue;
+        }
+
+        APP_Printf("[APP] touch down\r\n");
+
+        move_cnt = 0U;
+        read_cnt = 0U;
+
+        /* 按住期间连续读点。
+         *
+         * 🔴 必须重试，不能一次读不到就 break：EXTI 在手指接触瞬间触发，
+         *    但 TSC_CFG=0x9A（4 次平均 + 500µs 建立 + 500µs 转换）意味着
+         *    一组数据要 2~3ms 才落进 FIFO。边沿刚到时 FIFO 必然是空的，
+         *    不重试就会每次都打印 "0 updates" 且画不出点。
+         *
+         *    ⚠️ 每轮 `BSP_Touch_Read()` 内含最多 4ms 的卡死检测忙等
+         *       （STMPE811 硅缺陷规避），所以 3 轮 ≈ 57ms，抬手判定滞后
+         *       同样约 57ms。接 LVGL 若发现"快速连点丢第一次"，优先把
+         *       APP_TOUCH_READ_RETRY 降到 2 —— 那个 4ms 是防芯片死锁的，不能删。 */
+        for (;;)
+        {
+            uint8_t got = 0U;
+            uint8_t retry = 0U;
+
+            for (retry = 0U; retry < APP_TOUCH_READ_RETRY; retry++)
+            {
+                if ((BSP_Touch_Read(&ts) == BSP_OK) && (ts.pressed != 0U))
+                {
+                    got = 1U;
+                    break;
+                }
+                osDelay(APP_TOUCH_POLL_MS);
+            }
+
+            if (got == 0U)
+            {
+                break;      /* 连续多次无点 = 真的松开了 */
+            }
+
+            read_cnt++;     /* 不能用 move_cnt 判：按住不动时坐标不变，
+                             * move_cnt 第一帧后就不再增长，会被误判成误唤醒 */
+
+            /* 位置变了才重画：擦旧 + 画新。不用整屏清 —— 会闪一下。 */
+            if ((drawn == 0U) || (ts.x != mark_x) || (ts.y != mark_y))
+            {
+                if (drawn != 0U)
+                {
+                    app_touch_erase_mark(mark_x, mark_y);
+                }
+
+                app_touch_draw_mark(ts.x, ts.y);
+                mark_x = ts.x;
+                mark_y = ts.y;
+                drawn  = 1U;
+                move_cnt++;
+            }
+
+            /* 必须让出 CPU，否则同级任务（心跳）永远轮不上 */
+            osDelay(APP_TOUCH_POLL_MS);
+        }
+
+        /* ---- 松开：擦掉标记 ---- */
+        if (drawn != 0U)
+        {
+            app_touch_erase_mark(mark_x, mark_y);
+            drawn = 0U;
+        }
+
+        /* 一个点都没读到 = 这次唤醒没有对应的真实触摸，静默丢弃。
+         * ⚠️ 不要用 osDelay 补"确认窗口"，那只会把抬手判定拖得更长。 */
+        if (read_cnt == 0U)
+        {
+            continue;
+        }
+
+        APP_Printf("[APP] touch up (%lu updates, %lu reads)\r\n",
+                   (unsigned long)move_cnt, (unsigned long)read_cnt);
     }
 }
 
@@ -102,16 +211,15 @@ void StartAppHeartTask(void const *argument)
 
     (void)argument;
 
-    printf("[TASK] %s started (prio %u, stack %u B)\r\n",
+    APP_Printf("[TASK] %s started (prio %u, stack %u B)\r\n",
            APP_TASK_NAME_HEART,
            (unsigned)APP_TASK_PRIO_HEART,
            (unsigned)APP_TASK_STACK_HEART_BYTES);
 
     for (;;)
     {
-        /* ⚠️ 这里用相对延时 osDelay：周期允许漂移。
-         *    将来做严格采样节拍（P1 陀螺仪 100Hz）时必须换
-         *    vTaskDelayUntil，别照抄这里。 */
+        /* ⚠️ 相对延时，周期允许漂移。做严格采样节拍（P1 陀螺仪 100Hz）
+         *    时必须换 vTaskDelayUntil，别照抄这里。 */
         osDelay(HEART_TICK_MS);
         beat++;
 
@@ -125,26 +233,31 @@ void StartAppHeartTask(void const *argument)
         if ((beat % ALIVE_TICKS) == 0U)                     /* 存活日志 10s 一行 */
         {
             /* free = 栈高水位剩余字节；持续变小就要加大 APP_TASK_STACK_*_WORDS */
-            printf("[APP] alive: beat=%lu | free key %lu B / heart %lu B\r\n",
+            APP_Printf("[APP] alive: beat=%lu | free key %lu B / heart %lu B / "
+                   "touch %lu B\r\n",
                    (unsigned long)beat,
                    (unsigned long)(uxTaskGetStackHighWaterMark(
                                        (TaskHandle_t)AppKeyTaskHandle)
                                    * sizeof(StackType_t)),
                    (unsigned long)(uxTaskGetStackHighWaterMark(
                                        (TaskHandle_t)AppHeartTaskHandle)
+                                   * sizeof(StackType_t)),
+                   (unsigned long)(uxTaskGetStackHighWaterMark(
+                                       (TaskHandle_t)AppTouchTaskHandle)
                                    * sizeof(StackType_t)));
         }
     }
 }
 
 /**
-  * @brief  创建 App 的两个任务
+  * @brief  创建 App 的三个任务
   * @retval 0 = 成功；1 = 有任务创建失败
   * @note   ⚠️ 栈大小参数是 **word 数**，不是字节。
   */
 uint8_t App_TasksCreate(void)
 {
-    /* 按键优先级高于心跳：按键是对人的响应，要灵敏；平时它阻塞，占不到 CPU */
+    /* 按键优先级最高档(5)：人机输入要灵敏。
+     * ⚠️ 不要填 3 —— 那是 defaultTask 的值，占了就变时间片互抢。 */
     AppKeyTaskHandle = (osThreadId)xTaskCreateStatic(
         (TaskFunction_t)StartAppKeyTask,
         APP_TASK_NAME_KEY,
@@ -156,11 +269,12 @@ uint8_t App_TasksCreate(void)
 
     if (AppKeyTaskHandle == NULL)
     {
-        printf("[TASK] FATAL: create %s failed\r\n", APP_TASK_NAME_KEY);
+        APP_Printf("[TASK] FATAL: create %s failed\r\n", APP_TASK_NAME_KEY);
         return 1U;
     }
 
-    /* 心跳优先级低于按键：它要 printf（占栈多），抢占按键没有意义 */
+    /* 心跳刻意压到 2，**低于 defaultTask 的 3**：它要 printf（一次几百字节），
+     * 低于 all 才不会中途被截断。⚠️ 以前填 3，日志会被切碎。 */
     AppHeartTaskHandle = (osThreadId)xTaskCreateStatic(
         (TaskFunction_t)StartAppHeartTask,
         APP_TASK_NAME_HEART,
@@ -172,18 +286,41 @@ uint8_t App_TasksCreate(void)
 
     if (AppHeartTaskHandle == NULL)
     {
-        printf("[TASK] FATAL: create %s failed\r\n", APP_TASK_NAME_HEART);
+        APP_Printf("[TASK] FATAL: create %s failed\r\n", APP_TASK_NAME_HEART);
         (void)vTaskDelete((TaskHandle_t)AppKeyTaskHandle);   /* 回滚已建的那个 */
         AppKeyTaskHandle = NULL;
         return 1U;
     }
 
-    printf("[TASK] created (static): %s prio=%u stack=%uB, "
-           "%s prio=%u stack=%uB, heap free %u B\r\n",
+    /* 触摸与按键同级：都是对人机输入的响应，且平时都阻塞着不占 CPU */
+    AppTouchTaskHandle = (osThreadId)xTaskCreateStatic(
+        (TaskFunction_t)StartAppTouchTask,
+        APP_TASK_NAME_TOUCH,
+        APP_TASK_STACK_TOUCH_WORDS,
+        NULL,
+        (UBaseType_t)APP_TASK_PRIO_TOUCH,
+        s_touch_stack,
+        &s_touch_tcb);
+
+    if (AppTouchTaskHandle == NULL)
+    {
+        APP_Printf("[TASK] FATAL: create %s failed\r\n", APP_TASK_NAME_TOUCH);
+        /* 回滚前两个，避免"半创建"状态 */
+        (void)vTaskDelete((TaskHandle_t)AppHeartTaskHandle);
+        (void)vTaskDelete((TaskHandle_t)AppKeyTaskHandle);
+        AppHeartTaskHandle = NULL;
+        AppKeyTaskHandle   = NULL;
+        return 1U;
+    }
+
+    APP_Printf("[TASK] created (static): %s prio=%u stack=%uB, "
+           "%s prio=%u stack=%uB, %s prio=%u stack=%uB, heap free %u B\r\n",
            APP_TASK_NAME_KEY,   (unsigned)APP_TASK_PRIO_KEY,
            (unsigned)APP_TASK_STACK_KEY_BYTES,
            APP_TASK_NAME_HEART, (unsigned)APP_TASK_PRIO_HEART,
            (unsigned)APP_TASK_STACK_HEART_BYTES,
+           APP_TASK_NAME_TOUCH, (unsigned)APP_TASK_PRIO_TOUCH,
+           (unsigned)APP_TASK_STACK_TOUCH_BYTES,
            (unsigned)xPortGetFreeHeapSize());
 
     return 0U;
@@ -196,18 +333,22 @@ uint8_t App_TasksCreate(void)
 App_Status_t App_StartTasks(void)
 {
     if ((app_task_is_ready(AppKeyTaskHandle,   APP_TASK_NAME_KEY)   == 0U) ||
-        (app_task_is_ready(AppHeartTaskHandle, APP_TASK_NAME_HEART) == 0U))
+        (app_task_is_ready(AppHeartTaskHandle, APP_TASK_NAME_HEART) == 0U) ||
+        (app_task_is_ready(AppTouchTaskHandle, APP_TASK_NAME_TOUCH) == 0U))
     {
         return APP_ERR_INIT;
     }
 
-    printf("[APP] task prio: %s=%u, %s=%u (expect %u / %u)\r\n",
+    APP_Printf("[APP] task prio: %s=%u, %s=%u, %s=%u (expect %u / %u / %u)\r\n",
            APP_TASK_NAME_KEY,
            (unsigned)uxTaskPriorityGet((TaskHandle_t)AppKeyTaskHandle),
            APP_TASK_NAME_HEART,
            (unsigned)uxTaskPriorityGet((TaskHandle_t)AppHeartTaskHandle),
+           APP_TASK_NAME_TOUCH,
+           (unsigned)uxTaskPriorityGet((TaskHandle_t)AppTouchTaskHandle),
            (unsigned)APP_TASK_PRIO_KEY,
-           (unsigned)APP_TASK_PRIO_HEART);
+           (unsigned)APP_TASK_PRIO_HEART,
+           (unsigned)APP_TASK_PRIO_TOUCH);
 
     return APP_OK;
 }
@@ -216,17 +357,36 @@ App_Status_t App_StartTasks(void)
 
 /**
   * @brief  B1 按下时做的事
-  * @note   翻红灯而不是"按住亮、松开灭"：后者不亮时分不清是按键没读到
+  * @note   翻转而不是"按住亮、松开灭"：后者不亮时分不清是按键没读到
   *         还是 LED 坏了。每次按都明确翻转，配合串口打印能立刻分清
   *         是输入问题还是输出问题。
-  *
-  *         将来动作变多（进菜单、长按进设置）再拆成独立模块。
   */
 static void app_key_on_press(void)
 {
     (void)BSP_LED_Toggle(BSP_LED_RED);
 
-    printf("[APP] B1 pressed\r\n");
+    APP_Printf("[APP] B1 pressed\r\n");
+}
+
+/**
+  * @brief  在触点画一个方块
+  * @param  x,y  触点
+  * @note   边界夹紧由 BSP_LCD_FillSquare() 负责，触点靠近边缘也不会越界。
+  */
+static void app_touch_draw_mark(uint16_t x, uint16_t y)
+{
+    (void)BSP_LCD_FillSquare(x, y, TOUCH_MARK_SIZE, TOUCH_MARK_COLOR);
+}
+
+/**
+  * @brief  擦掉触点方块（画成黑色）
+  * @note   B0 阶段背景就是纯黑，擦成黑色等价于恢复原样。
+  *         ⚠️ **铺了背景图后这里会留下黑方块**，届时改成从背景缓冲
+  *            DMA2D M2M 拷回，或双缓冲每帧全重绘（LVGL 阶段的事）。
+  */
+static void app_touch_erase_mark(uint16_t x, uint16_t y)
+{
+    (void)BSP_LCD_FillSquare(x, y, TOUCH_MARK_SIZE, BSP_COLOR_BLACK);
 }
 
 /**
@@ -237,8 +397,8 @@ static uint8_t app_task_is_ready(osThreadId id, const char *name)
 {
     if (id == NULL)
     {
-        printf("[APP] FATAL: task '%s' was not created.\r\n", name);
-        printf("[APP] Check: Core/Src/freertos.c -> USER CODE BEGIN RTOS_THREADS "
+        APP_Printf("[APP] FATAL: task '%s' was not created.\r\n", name);
+        APP_Printf("[APP] Check: Core/Src/freertos.c -> USER CODE BEGIN RTOS_THREADS "
                "must call App_TasksCreate().\r\n");
         return 0U;
     }

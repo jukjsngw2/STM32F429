@@ -4,59 +4,24 @@
   * @brief   ILI9341 LCD 板级驱动（B0.4）—— LTDC 直驱 + SPI5 传命令 + DMA2D 填充。
   ******************************************************************************
   *
-  * 【先理解这块屏是怎么被驱动的 —— 两条完全不同的链路】
-  *
-  *   ┌──────────────────────── 像素数据（快）────────────────────────┐
-  *   │  帧缓冲(SDRAM) ──DMA2D 填充/搬运──▶ LTDC 硬件 ──并口18bit──▶ 屏
-  *   │  0xD0000000                        每帧自动扫描，CPU 不参与
-  *   └──────────────────────────────────────────────────────────────┘
-  *
-  *   ┌──────────────────────── 控制命令（慢）────────────────────────┐
-  *   │  CPU ──SPI5──▶ 屏的寄存器（上电序列、开显示、设 MAC 等）      │
-  *   │  只在初始化时用几十条，之后基本不再碰
-  *   └──────────────────────────────────────────────────────────────┘
-  *
-  *   关键认知：**LTDC 一使能，屏就会持续显示帧缓冲里的内容**，
-  *   我们不需要"发送画面"。要改画面，只要改 SDRAM 里的像素，
-  *   下一个扫描周期自然就显示出来了。这是 LTDC 相比 SPI 刷屏的根本优势。
-  *
-  * 【为什么初始化必须先跑 SPI 序列，再开 LTDC 图层】
-  *   ILI9341 上电后处于"睡眠 + 显示关闭"状态，内部寄存器全是默认值：
-  *     - 电源电路没配好 → 不显示
-  *     - 像素格式默认可能是 18bit → 收 RGB565 会错位
-  *     - MAC(0x36) 默认 0x00 → 显示方向可能不是我们要的
-  *   必须先用 SPI 把这些配好、`SLEEP_OUT` 退出睡眠、`DISPLAY_ON` 打开显示，
-  *   之后 LTDC 送来的像素才会被正确呈现。
-  *   顺序反过来（先开 LTDC）不会崩，但会看到花屏或黑白噪点。
-  *
-  * 【为什么 DMA2D 填充比 CPU 循环快】
-  *   CPU 循环：LD (读指令) + STRH (写半字) 交替，每次写之间还有总线仲裁，
-  *             168MHz 下填 153KB 大约 20~30ms。
-  *   DMA2D：   一条命令配置好，硬件以 SDRAM 满带宽连续搬运，
-  *             理论上 153600 字节 ÷ (84MHz × 2 字节) ≈ 0.9ms。
-  *   差 20~30 倍。清屏、刷背景这类操作必须走 DMA2D。
-  *
   * @attention 本文件属于 BSP 层，CubeMX 不会重新生成它。
   *
-  ******************************************************************************
+  * 【两条完全不同的链路】
+  *   像素数据：帧缓冲(SDRAM 0xD0000000) ──DMA2D──▶ LTDC ──并口 18bit──▶ 屏
+  *   控制命令：CPU ──SPI5──▶ 屏寄存器（只在初始化时用）
   *
-  * 【🔴 SPI5 是共享总线 —— LCD 与陀螺仪共用】
+  *   🔴 关键认知：LTDC 一使能就持续扫描帧缓冲，我们不需要"发送画面"。
+  *      改画面 = 改 SDRAM 里的像素。
   *
-  *   PF7 (SCK)  ──┬── LCD      CS = PC2
-  *   PF8 (MISO) ─┤    L3GD20   CS = PC1
-  *   PF9 (MOSI) ─┘
+  *   必须先跑 SPI 序列再开 LTDC 图层：ILI9341 上电是"睡眠 + 显示关闭"，
+  *   电源/像素格式/MAC 全是默认值。顺序反过来不崩，但会花屏或黑白噪点。
   *
-  *   两块器件挂在同一组 SPI 线上，靠**各自的片选**区分。
-  *   这意味着：
-  *     ① 任何时刻只能有一个 CS 被拉低，否则两个器件会同时响应，数据全乱
-  *     ② B0.6 写陀螺仪驱动时，必须保证 LCD 的 CS 是高的
-  *     ③ 不需要为它们各配一个 SPI 外设 —— 引脚就这一组
+  *   清屏/刷背景必须走 DMA2D：CPU 循环填 153KB 约 20~30ms，
+  *   DMA2D 约 0.9ms，差 20~30 倍。
   *
-  *   ⚠️ 但要注意一个真实风险：本文件只控制 LCD 的 CS，
-  *      **不负责陀螺仪的 CS**。如果将来 LCD 和陀螺仪在两个不同任务里
-  *      同时访问 SPI5，需要一把互斥锁（FreeRTOS mutex）保护整条总线。
-  *      B0 阶段两者都是单次、初始化期访问，暂不需要。
-  *
+  * 🔴 SPI5 是共享总线：LCD(CS=PC2) 与 L3GD20(CS=PC1) 共用 PF7/PF8/PF9。
+  *     任何时刻只能有一个 CS 拉低。B0.6 写陀螺仪驱动时必须保证 LCD CS 为高。
+  *     若将来两者在不同任务里同时访问 SPI5，需要一把互斥锁保护整条总线。
   ******************************************************************************
   */
 
@@ -98,13 +63,10 @@
 
 /**
   * @brief MAC(0x36) 的值 0xC8
-  * @note  二进制 1100 1000：
-  *          bit7 MY=1  ─ 行地址方向反转
-  *          bit6 MX=1  ─ 列地址方向反转
-  *          bit5 MV=0  ─ 不交换行列
-  *          bit3 BGR=1 ─ RGB 顺序为 BGR（这块屏的物理排线是 BGR）
+  * @note  bit7 MY=1（行反转）| bit6 MX=1（列反转）| bit5 MV=0（不交换行列）
+  *        | bit3 BGR=1（本屏物理排线是 BGR）
   *        MX+MY 同时置 1 = 画面旋转 180°。
-  *        如果哪天显示上下颠倒或左右镜像，先动这里的位，不要改 LTDC 时序。
+  *        ⚠️ 显示上下颠倒或左右镜像时，先动这里的位，不要改 LTDC 时序。
   */
 #define ILI9341_MAC_VALUE           0xC8U
 
@@ -126,11 +88,29 @@ static uint32_t            s_fb_addr   = 0U;
 /* Private functions ---------------------------------------------------------*/
 
 /**
+  * @brief  RGB565 展开成 ARGB8888 位段布局，供 DMA2D 的 R2M 模式使用
+  * @retval 0x00RRGGBB 布局的 32 位色值
+  *
+  * @note   🔴 HAL_DMA2D_Start() 的 pdata 在 R2M 模式下不会原样写 OCOLR，
+  *         而是由 DMA2D_SetConfig() 按 A[31:24] R[23:16] G[15:8] B[7:0]
+  *         分三段提取再压回 RGB565。所以必须传 RGB888 位宽的布局 ——
+  *         裸 RGB565 或整体左移都是错的：
+  *           0xFFE0 裸传      → HAL 算出 0x07FC（黄变绿）
+  *           0xFFE0 << 16     → HAL 算出 0xE000（黄变红）
+  *         写法与 ST 官方 stm32f429i_discovery_lcd.c 的 LL_FillBuffer() 一致。
+  */
+static uint32_t lcd_rgb565_to_argb8888(uint16_t color)
+{
+    return ((((uint32_t)color & 0xF800U) << 8) |
+            (((uint32_t)color & 0x07E0U) << 5) |
+            (((uint32_t)color & 0x001FU) << 3));
+}
+
+/**
   * @brief  毫秒级延时
-  * @note   用 BSP_DelayMs 而不是 HAL_Delay：BSP_LCD_Init 在 App_Init 阶段
-  *         被调用，那时 BSP_KEY_Init 已经调过 xQueueCreateStatic()，
-  *         FreeRTOS 会故意关闭中断直到首个任务运行。窗口内 TIM6 被屏蔽，
-  *         uwTick 冻住，HAL_Delay 会永久死等。
+  * @note   ⚠️ 用 BSP_DelayMs 而不是 HAL_Delay：BSP_LCD_Init 在 App_Init 阶段
+  *         被调用，那时 BSP_KEY_Init 已调过 FreeRTOS API，中断被故意关闭
+  *         直到首个任务运行，uwTick 冻住，HAL_Delay 会永久死等。
   */
 static void lcd_delay_ms(uint32_t ms)
 {
@@ -139,11 +119,8 @@ static void lcd_delay_ms(uint32_t ms)
 
 /**
   * @brief  通过 SPI5 向屏发一个字节，同时控制 D/C 引脚
-  * @param  data 要发的字节
   * @param  is_data 1 = 数据，0 = 命令
-  * @note   为什么 D/C 要在 CS 拉低之后再切：
-  *         ILI9341 在 CS 上升沿锁存 D/C 状态，决定这一帧是命令还是数据。
-  *         提前切换也可以，但"CS 低 → 设 D/C → 发字节 → CS 高"是最稳的时序。
+  * @note   D/C 在 CS 拉低之后才切换：ILI9341 在 CS 上升沿锁存 D/C 状态。
   */
 static void lcd_spi_write(uint8_t data, uint8_t is_data)
 {
@@ -171,19 +148,12 @@ static void lcd_write_data(uint8_t data)
 
 /**
   * @brief  ILI9341 上电初始化序列
-  * @retval BSP_OK / BSP_ERR_HAL
-  * @note   这一大串寄存器值来自 ST 官方 BSP（stm32f429i_discovery / ili9341.c），
-  *         是屏厂提供的推荐值，**不要自己改着玩**。
-  *
-  *         每一组的含义（理解了就不用背）：
-  *           0xCA/0xCF/0xED/0xE8/0xEA/0xF7  电源与泵电路时序，决定供电是否稳
-  *           0xC0/0xC1/0xC5/0xC7           各路电压幅值
-  *           0xB1/0xB6                     帧率与显示功能（扫描方向、门线数）
-  *           0x36 (MAC)                    内存访问方向
-  *           0xF6/0xB0                     并口模式（LTDC 用的是 RGB 并口）
-  *           0xE0/0xE1                     正负 Gamma 校正，决定灰阶曲线
-  *           0x11  SLEEP_OUT               退出睡眠，必须等 120ms 以上
-  *           0x29  DISPLAY_ON              打开显示输出
+  * @note   寄存器值来自 ST 官方 BSP（stm32f429i_discovery / ili9341.c），
+  *         是屏厂推荐值，**不要自己改着玩**。
+  *         分组含义：0xCA/0xCF/0xED/0xE8/0xEA/0xF7 电源与泵电路时序；
+  *         0xC0/0xC1/0xC5/0xC7 各路电压；0xB1/0xB6 帧率与扫描；
+  *         0x36 MAC 方向；0xF6/0xB0 并口模式；
+  *         0xE0/0xE1 Gamma；0x11 退睡眠（必等 120ms+）；0x29 开显示。
   */
 static BSP_Status_t lcd_panel_init_sequence(void)
 {
@@ -245,19 +215,8 @@ static BSP_Status_t lcd_panel_init_sequence(void)
 }
 
 /**
-  * @brief  用 DMA2D 填充一块矩形区域
-  * @param  fb      目标帧缓冲地址
-  * @param  color   RGB565 颜色
-  * @param  x,y,w,h 区域（已保证在屏内）
-  * @note   DMA2D 的"寄存器到存储器"(R2M) 模式：
-  *          OOR  = 输出颜色（0x00RRGGBB 格式，RGB565 时高位补 0）
-  *          OCOLR= OutputOffset，换行时跳过多少像素
-  *
-  *         为什么 OutputOffset 常常是 0：
-  *           我们只填一块连续的区域，每行 w 个像素紧挨着画，
-  *           填完 w 个后自动换到下一行起点 —— 但下一行在帧缓冲里
-  *           距离上一行末尾有 (屏宽 - w) 个像素的空隙，
-  *           所以要填这个空隙值。
+  * @brief  用 DMA2D 填充一块矩形区域（区域已保证在屏内）
+  * @note   R2M 模式：OCOLR = 输出颜色，OOR = 换行时跳过的像素数
   */
 static BSP_Status_t lcd_dma2d_fill(uint32_t fb, uint16_t color,
                                    uint16_t x, uint16_t y, uint16_t w, uint16_t h)
@@ -273,8 +232,7 @@ static BSP_Status_t lcd_dma2d_fill(uint32_t fb, uint16_t color,
         return BSP_ERR_HAL;
     }
 
-    /* RGB565 值要左移 16 位放进 OCOLR 的高半部分（ARGB888 布局中的 R 起点） */
-    if (HAL_DMA2D_Start(&hdma2d, (uint32_t)color, dst, w, h) != HAL_OK)
+    if (HAL_DMA2D_Start(&hdma2d, lcd_rgb565_to_argb8888(color), dst, w, h) != HAL_OK)
     {
         return BSP_ERR_HAL;
     }
@@ -291,35 +249,27 @@ static BSP_Status_t lcd_dma2d_fill(uint32_t fb, uint16_t color,
 
 /**
   * @brief  初始化 LCD
-  * @retval BSP_OK / BSP_ERR_HAL / BSP_ERR_PARAM
   */
 BSP_Status_t BSP_LCD_Init(void)
 {
-    /* ---------- 步骤 0：前置检查 ---------- */
-    /* 帧缓冲在 SDRAM 里，SDRAM 没起来就直接 BusFault，这里先拦一道 */
+    /* 帧缓冲在 SDRAM 里，SDRAM 没起来就直接 BusFault，先拦一道 */
     if (BSP_SDRAM_IsReady() == 0U)
     {
         BSP_LOG("LCD init: SDRAM not ready");
         return BSP_ERR_NOT_INIT;
     }
 
-    /* ---------- 步骤 1：硬件复位 ILI9341 ---------- */
-    /* 复位脚低电平 ≥10μs 即可，这里给 20ms 富余。
-     * 复位是必需的：CubeMX 生成的 GPIO 初始电平不确定，
-     * 而且屏可能在上电瞬间残留了上一轮的状态。 */
+    /* 硬件复位：复位脚低电平 ≥10μs 即可，这里给 20ms 富余。
+     * 必需：CubeMX 生成的 GPIO 初始电平不确定，屏也可能残留上一轮状态。 */
     HAL_GPIO_WritePin(BSP_LCD_RST_PORT, BSP_LCD_RST_PIN, GPIO_PIN_RESET);
     lcd_delay_ms(20U);
     HAL_GPIO_WritePin(BSP_LCD_RST_PORT, BSP_LCD_RST_PIN, GPIO_PIN_SET);
     lcd_delay_ms(120U);     /* 手册：复位后等 120ms 才能发命令 */
 
-    /* ---------- 步骤 2：SPI 上电序列（配电源/格式/Gamma/开显示）---------- */
     (void)lcd_panel_init_sequence();
 
-    /* ---------- 步骤 3：清空帧缓冲 ---------- */
-    /* 为什么必须先清：
-     * SDRAM 上电后内容是随机的（电容漏电后状态未知）。
-     * LTDC 一使能就会把这块垃圾数据显示出来 —— 不刷黑就会看到雪花屏。
-     * 而且清屏同时验证了 DMA2D 通路是否正常。 */
+    /* 必须先清帧缓冲：SDRAM 上电内容随机，LTDC 一使能就会显示出来（雪花屏）。
+     * 清屏同时验证了 DMA2D 通路。 */
     s_fb_addr = BSP_SDRAM_FB0_ADDR;
 
     if (BSP_LCD_Clear(BSP_COLOR_BLACK) != BSP_OK)
@@ -328,10 +278,7 @@ BSP_Status_t BSP_LCD_Init(void)
         return BSP_ERR_HAL;
     }
 
-    /* ---------- 步骤 4：打开 LTDC 图层 ---------- */
-    /* MX_LTDC_Init() 已经配好时序和图层参数，但 CubeMX 生成代码里
-     * 图层是使能状态还是需要手动打开，取决于 .ioc 里的设置。
-     * 这里显式打开一次，保证确定的行为。 */
+    /* MX_LTDC_Init() 已配好时序与图层参数，这里显式打开一次保证确定行为 */
     __HAL_LTDC_LAYER_ENABLE(&hltdc, 0U);
     __HAL_LTDC_RELOAD_CONFIG(&hltdc);
 
@@ -351,9 +298,8 @@ BSP_Status_t BSP_LCD_Clear(uint16_t color)
 {
     if (s_lcd_ready == 0U)
     {
-        /* 初始化流程内部会先清屏再置位 s_lcd_ready，
-         * 所以这里不能直接判 not init，需要允许"初始化中"调用。
-         * 用 s_fb_addr 是否已设置来区分。 */
+        /* ⚠️ 初始化流程内部会先清屏再置位 s_lcd_ready，所以不能直接判
+         * not init；用 s_fb_addr 是否已设置来区分。 */
         if (s_fb_addr == 0U)
         {
             return BSP_ERR_NOT_INIT;
@@ -365,7 +311,7 @@ BSP_Status_t BSP_LCD_Clear(uint16_t color)
 }
 
 /**
-  * @brief  填充矩形区域（自动裁剪越界）
+  * @brief  填充矩形区域（自动裁剪越界，完全在屏外时静默返回 OK）
   */
 BSP_Status_t BSP_LCD_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                               uint16_t color)
@@ -380,7 +326,6 @@ BSP_Status_t BSP_LCD_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
         return BSP_ERR_PARAM;
     }
 
-    /* 越界裁剪：完全在屏外就直接返回，不报错 */
     if ((x >= BSP_LCD_WIDTH) || (y >= BSP_LCD_HEIGHT))
     {
         return BSP_OK;
@@ -398,10 +343,42 @@ BSP_Status_t BSP_LCD_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
     return lcd_dma2d_fill(s_fb_addr, color, x, y, w, h);
 }
 
+BSP_Status_t BSP_LCD_FillSquare(uint16_t cx, uint16_t cy, uint16_t size,
+                                uint16_t color)
+{
+    uint16_t half;
+    uint16_t x0;
+    uint16_t y0;
+
+    if (size == 0U)
+    {
+        return BSP_ERR_PARAM;
+    }
+
+    /* ⚠️ 两层夹紧，缺一不可：
+     *   上溢 —— cx < size/2 时 cx - half 会回绕成 65532，必须先夹到 0；
+     *   下溢 —— x0 顶到 239 时 FillRect 判"完全在屏外"而整个不画，
+     *           所以这里要把 x0 压回屏内，尺寸交给 FillRect 裁。 */
+    half = (uint16_t)(size / 2U);
+    x0 = (cx > half) ? (uint16_t)(cx - half) : 0U;
+    y0 = (cy > half) ? (uint16_t)(cy - half) : 0U;
+
+    if (x0 >= BSP_LCD_WIDTH)
+    {
+        x0 = (uint16_t)(BSP_LCD_WIDTH - 1U);
+    }
+    if (y0 >= BSP_LCD_HEIGHT)
+    {
+        y0 = (uint16_t)(BSP_LCD_HEIGHT - 1U);
+    }
+
+    return BSP_LCD_FillRect(x0, y0, size, size, color);
+}
+
 /**
   * @brief  画单个像素
   * @note   不走 DMA2D：启动一次 DMA2D 要写十几个寄存器 + 轮询，
-  *         比直接写一个 uint16_t 慢得多。单点绘制用 CPU 更划算。
+  *         比直接写一个 uint16_t 慢得多。
   */
 BSP_Status_t BSP_LCD_DrawPixel(uint16_t x, uint16_t y, uint16_t color)
 {
@@ -421,41 +398,6 @@ BSP_Status_t BSP_LCD_DrawPixel(uint16_t x, uint16_t y, uint16_t color)
 
     /* volatile 必需：否则编译器可能把多次写合并或直接丢弃 */
     fb[(uint32_t)y * BSP_LCD_WIDTH + x] = color;
-
-    return BSP_OK;
-}
-
-/**
-  * @brief  切换帧缓冲（双缓冲）
-  */
-BSP_Status_t BSP_LCD_SetFrameBuffer(uint32_t fb_addr)
-{
-    if (s_lcd_ready == 0U)
-    {
-        return BSP_ERR_NOT_INIT;
-    }
-
-    /* 只接受 SDRAM 范围内的地址，防止传错指针把 LTDC 指到野地 */
-    if ((fb_addr < BSP_SDRAM_BASE_ADDR) ||
-        (fb_addr >= (BSP_SDRAM_BASE_ADDR + BSP_SDRAM_SIZE_BYTES)))
-    {
-        return BSP_ERR_PARAM;
-    }
-
-    /* 32 字节对齐检查 */
-    if ((fb_addr % BSP_LCD_FB_ALIGN) != 0U)
-    {
-        return BSP_ERR_PARAM;
-    }
-
-    /* HAL_LTDC_SetAddress 内部会做 shadow register + reload，
-     * 新地址在下一次垂直消隐时才真正生效，不会撕裂当前帧。 */
-    if (HAL_LTDC_SetAddress(&hltdc, fb_addr, 0U) != HAL_OK)
-    {
-        return BSP_ERR_HAL;
-    }
-
-    s_fb_addr = fb_addr;
 
     return BSP_OK;
 }

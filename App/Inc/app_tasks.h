@@ -4,70 +4,7 @@
   * @brief   App 层任务：划分、优先级、栈大小、创建接口。
   ******************************************************************************
   *
-  * 【任务划分原则】
-  *
-  *   按"**阻塞源**"划任务，而不是按"功能"划。同一个任务里的代码
-  *   应该等待同一类事件；如果一个任务里既等按键又等定时器，
-  *   那它的 `osDelay` 周期就被最快的那个绑死，慢的那件事白白唤醒。
-  *
-  *   本工程的阻塞源只有两种：
-  *     ① 人按键          → 事件驱动，等待时长不可预测
-  *     ② 定期要做事      → 时间驱动，周期固定
-  *
-  *   所以划成两个任务，各自用最自然的等待方式。
-  *
-  * 【优先级分配】
-  *
-  *   FreeRTOS 是抢占式，数值越大优先级越高（0 = 空闲）。
-  *   本工程实际用 FreeRTOS 原生值 4 / 3（不是 CMSIS 的 24 / 16，
-  *   因为这里直接调 xTaskCreateStatic，不经过 cmsis_os 的映射）：
-  *
-  *   ┌──────────────┬──────────┬─────────┬──────────────────────────┐
-  *   │ 任务          │ 优先级    │ 栈       │ 理由                      │
-  *   ├──────────────┼──────────┼─────────┼──────────────────────────┤
-  *   │ AppKeyTask   │ 4        │ 768 B   │ 人按键的响应要快，且它平时   │
-  *   │              │          │         │ 是阻塞的，占不到 CPU        │
-  *   │ AppHeartTask │ 3        │ 1024 B  │ 心跳和日志都不急，慢一点无妨 │
-  *   │              │          │         │ 但它要 printf，栈要够       │
-  *   │ defaultTask  │ 3        │ 16 KB   │ CubeMX 建的，跑 USB Host   │
-  *   │ IDLE         │ 0        │ 512 B   │ 内核，静态分配              │
-  *   └──────────────┴──────────┴─────────┴──────────────────────────┘
-  *
-  *   ⚠️ 优先级不能都设成一样 —— 那就退化成时间片轮转，
-  *      按键任务要等心跳任务用完时间片才轮到，响应会变差。
-  *
-  * 【三个任务分别归谁管 —— 三方分工】
-  *
-  *   ┌──────────────┬──────────────────────────────────────────────┐
-  *   │ defaultTask  │ **完全归 CubeMX**：.ioc 的 FREERTOS.Tasks01     │
-  *   │              │ 定义，freertos.c 生成创建代码。本项目不碰它。   │
-  *   ├──────────────┼──────────────────────────────────────────────┤
-  *   │ AppKeyTask    │ **完全归本项目**：宏定义在本文件，创建在          │
-  *   │ AppHeartTask  │ app_tasks.c 的 App_TasksCreate()，函数体在       │
-  *   │              │ app_tasks.c。.ioc 里**不登记**这两个任务。       │
-  *   └──────────────┴──────────────────────────────────────────────┘
-  *
-  *   ⚠️ 为什么不在 CubeMX 的 Tasks 表格里加这两行：
-  *      .ioc 是 CubeMX 的私有格式，手改容易出问题（行尾稍变就整段
-  *      读不出来）。凡是需要 CubeMX 侧配置的事情，一律由人在界面里做，
-  *      代码这边不写 .ioc。
-  *
-  *      所以两个 App 任务用**静态分配**创建（xTaskCreateStatic），
-  *      栈放在 .bss 里，完全不依赖 CubeMX 的任务表，也不和
-  *      defaultTask 抢 configTOTAL_HEAP_SIZE。
-  *
-  * 【栈大小的单位】
-  *
-  *   xTaskCreateStatic 的第 3 个参数（usStackDepth）单位是 **word（4 字节）**。
-  *   本文件用 `_BYTES` 宏写人类可读的字节数，再用 `_WORDS` 换算，
-  *   换算点只有这一处，不会搞混。
-  *
-  *   实测方法（本工程已开 configCHECK_FOR_STACK_OVERFLOW=2）：
-  *   跑一段时间后看串口的 `free key=xxx B / heart=xxx B`，
-  *   应保留 25% 以上余量。
-  *
   * @attention 本文件属于 App 层，CubeMX 不会碰它。
-  *
   ******************************************************************************
   */
 
@@ -89,26 +26,84 @@ extern "C" {
 /** @brief 任务名（上限 configMAX_TASK_NAME_LEN=16，含结尾 '\0'） */
 #define APP_TASK_NAME_KEY               "AppKeyTask"
 #define APP_TASK_NAME_HEART             "AppHeartTask"
+#define APP_TASK_NAME_TOUCH             "AppTouchTask"
 
 /** @brief 栈大小（**字节**，人类直观单位） */
 #define APP_TASK_STACK_KEY_BYTES        768U
 #define APP_TASK_STACK_HEART_BYTES      1024U
 
-/** @brief 字节 → word 换算，供 xTaskCreateStatic 使用 */
+/**
+  * @brief 触摸任务栈
+  * @note  比按键多 256 B：`BSP_Touch_Read()` 内含 printf。
+  *        ⚠️ 调校准时（BSP_TOUCH_LOG_RAW=1）留意 touch 余量，低于 30% 就加到 1280 B。
+  */
+#define APP_TASK_STACK_TOUCH_BYTES      1024U
+
+/** @brief 字节 → word 换算，供 xTaskCreateStatic 使用（单位是 word，不是字节） */
 #define APP_TASK_STACK_KEY_WORDS        (APP_TASK_STACK_KEY_BYTES / 4U)
 #define APP_TASK_STACK_HEART_WORDS      (APP_TASK_STACK_HEART_BYTES / 4U)
+#define APP_TASK_STACK_TOUCH_WORDS      (APP_TASK_STACK_TOUCH_BYTES / 4U)
 
 /**
-  * @brief 任务优先级（FreeRTOS 原生值，范围 1~6，0 保留给 IDLE）
-  * @note  configMAX_PRIORITIES = 7，所以合法范围 0~6。
+  * @brief 任务优先级（FreeRTOS **原生值**，合法范围 0~6，0 保留给 IDLE）
+  *
+  * @note  🔴 **不要用 3**：CubeMX 的 defaultTask 走 osThreadCreate()，
+  *        osPriorityNormal 经 makeFreeRtosPriority() 换算后正好是 3。
+  *        可用空档只有 1、2、4、5、6。
+  *        （本文件的 xTaskCreateStatic 传原生值，不做任何换算；两种创建
+  *         方式计量单位不同，这是历史上 printf 被截断的根因。）
+  *
+  *        AppTouchTask 与 AppKeyTask 同级（5）：都是人机输入，且都平时阻塞
+  *        在信号量/队列上，同级不会互相饿死。
+  *
+  *        AppHeartTask 刻意压到 2：它要 printf，低于 defaultTask 才不会被截断。
   */
-#define APP_TASK_PRIO_KEY               4U      /* 按键要灵敏 */
-#define APP_TASK_PRIO_HEART             3U      /* 心跳不急 */
+#define APP_TASK_PRIO_KEY               5U
+#define APP_TASK_PRIO_HEART             2U
+#define APP_TASK_PRIO_TOUCH             5U
+
+/**
+  * @brief 触摸任务两次读点的最小间隔（ms）
+  * @note  15ms + 约 1ms 的读点耗时 ≈ 60Hz。
+  *        ⚠️ 不要设成 0 —— 会连续占满 I2C 总线和 CPU。
+  */
+#define APP_TOUCH_POLL_MS               15U
+
+/**
+  * @brief 按下瞬间"读不到点"的重试次数
+  * @note  🔴 必需，不是优化：EXTI 在接触瞬间触发，但 TSC_CFG=0x9A 意味着
+  *        一组数据要 2~3ms 才落进 FIFO，边沿刚到时 FIFO 必然为空。
+  *
+  *  🔴 现在只是兜底保险 —— `touch_detect()` 自带 10ms 宽限窗口才是主力。
+  *     要压抬手延迟，**先降 `BSP_TOUCH_GRACE_POLLS` 而不是这里**（BSP 层
+  *     有数据立刻返回，这里会白等满 15ms）。
+  */
+#define APP_TOUCH_READ_RETRY            3U
+
+/* 编译期校验 ---------------------------------------------------------------- */
+
+/** @brief CubeMX defaultTask 换算后的优先级。改这里前先确认 .ioc 的 Tasks01 优先级 */
+#define APP_TASK_PRIO_DEFAULT_TASK      3U
+
+_Static_assert(APP_TASK_PRIO_KEY   != APP_TASK_PRIO_DEFAULT_TASK,
+               "APP_TASK_PRIO_KEY must not be 3 (defaultTask owns it)");
+_Static_assert(APP_TASK_PRIO_HEART != APP_TASK_PRIO_DEFAULT_TASK,
+               "APP_TASK_PRIO_HEART must not be 3 (defaultTask owns it)");
+_Static_assert(APP_TASK_PRIO_TOUCH != APP_TASK_PRIO_DEFAULT_TASK,
+               "APP_TASK_PRIO_TOUCH must not be 3 (defaultTask owns it)");
+
+_Static_assert(APP_TASK_PRIO_HEART < APP_TASK_PRIO_DEFAULT_TASK,
+               "AppHeartTask must stay below defaultTask, or its printf gets cut");
+
+_Static_assert((APP_TASK_PRIO_KEY   < 7U) &&
+               (APP_TASK_PRIO_HEART < 7U) &&
+               (APP_TASK_PRIO_TOUCH < 7U),
+               "priority must be < configMAX_PRIORITIES (7)");
 
 /* Exported functions prototypes ---------------------------------------------*/
 
 /**
-  * @brief  创建 App 的两个任务（静态分配），由 MX_FREERTOS_Init() 调用
+  * @brief  创建 App 的三个任务（静态分配），由 MX_FREERTOS_Init() 调用
   * @retval 0 = 成功；1 = 创建失败
   * @note   ⚠️ 调用点必须在 `Core/Src/freertos.c` 的
   *         `USER CODE BEGIN RTOS_THREADS` 段里 —— CubeMX 重生成代码时
@@ -118,10 +113,8 @@ uint8_t App_TasksCreate(void);
 
 /**
   * @brief  任务句柄检查（上电自检）
-  * @retval App_Status_t
-  * @note   主要抓"freertos.c 里 App_TasksCreate() 那行被人删了"。
-  *         调用点必须在 MX_FREERTOS_Init() **之后**，
-  *         否则句柄还是 NULL 会误报。
+  * @note   抓"freertos.c 里 App_TasksCreate() 那行被人删了"。
+  *         调用点必须在 MX_FREERTOS_Init() **之后**，否则句柄还是 NULL 会误报。
   */
 App_Status_t App_StartTasks(void);
 

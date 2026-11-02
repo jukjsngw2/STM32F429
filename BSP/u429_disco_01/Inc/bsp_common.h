@@ -4,12 +4,11 @@
   * @brief   BSP 层公共定义：统一的错误码、日志宏、编译期开关。
   ******************************************************************************
   *
-  * 【为什么 BSP 要有一套自己的错误码】
-  *   HAL 返回 HAL_StatusTypeDef（OK/ERROR/BUSY/TIMEOUT），但它表达不了
-  *   "SDRAM 读写校验失败"和"陀螺仪 WHO_AM_I 不对"的区别。
-  *   BSP 层自己定义一层，上层就能根据错误码决定是重试还是放弃。
-  *
   * @attention 本文件属于 BSP 层，CubeMX 不会碰它。
+  *
+  * 【为什么自建错误码】HAL 的 HAL_StatusTypeDef 表达不了
+  *   "SDRAM 校验失败"和"WHO_AM_I 不对"的区别；有了自己的错误码，
+  *   上层才能决定是重试还是放弃。
   *
   ******************************************************************************
   */
@@ -45,13 +44,24 @@ typedef enum
 
 /* Exported constants --------------------------------------------------------*/
 
-/* BSP 层日志开关。调试时打开，发布时关掉以减少串口压力 */
+/**
+  * @brief BSP 层日志开关。调试时打开，发布时关掉以减少串口压力
+  */
 #ifndef BSP_LOG_ENABLE
 #define BSP_LOG_ENABLE      1
 #endif
 
+/**
+  * @brief BSP 日志输出
+  * @note  走 `APP_Printf` 而不是裸 printf —— newlib 的 printf 不可重入，
+  *        多个任务同时输出会把格式串互相踩坏（实测踩过，见 app_retarget.h）。
+  *
+  *        ⚠️ 因此 **BSP_LOG 不能在中断上下文调用**（内部会拿互斥量）。
+  *           B0 阶段 BSP 日志都只在初始化或任务里打，没有这个场景。
+  */
 #if BSP_LOG_ENABLE
-  #define BSP_LOG(fmt, ...)     printf("[BSP] " fmt "\r\n", ##__VA_ARGS__)
+  #include "app_retarget.h"
+  #define BSP_LOG(fmt, ...)     APP_Printf("[BSP] " fmt "\r\n", ##__VA_ARGS__)
 #else
   #define BSP_LOG(fmt, ...)     do { } while (0)
 #endif

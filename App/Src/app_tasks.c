@@ -23,6 +23,7 @@
 #include "bsp_led.h"
 #include "bsp_lcd.h"
 #include "bsp_touch.h"
+#include "bsp_gyro.h"
 #include "cmsis_os.h"
 
 /* 任务句柄。CubeMX 只保留 defaultTaskHandle，这三个归 App 层 */
@@ -228,6 +229,20 @@ void StartAppHeartTask(void const *argument)
             green_state = (green_state == 0U) ? 1U : 0U;
             (void)BSP_LED_Set(BSP_LED_GREEN,
                               (green_state != 0U) ? BSP_LED_ON : BSP_LED_OFF);
+        }
+
+        /* 陀螺仪 1s 一行。带 + 号便于转板子时看方向是否符合右手系。
+         * 读一次约 12μs，占用可忽略，不值得为它单开任务。 */
+        if ((beat % 10U) == 0U)
+        {
+            BSP_Gyro_Data_t g;
+
+            if (BSP_Gyro_Read(&g) == BSP_OK)
+            {
+                APP_Printf("[GYRO] %+8.2f %+8.2f %+8.2f dps\r\n",
+                           (double)g.x_dps, (double)g.y_dps,
+                           (double)g.z_dps);
+            }
         }
 
         if ((beat % ALIVE_TICKS) == 0U)                     /* 存活日志 10s 一行 */

@@ -47,8 +47,8 @@ typedef enum
 
 /** @brief 版本号。每次提交有意义的改动时递增，方便从串口日志确认烧的是哪一版 */
 #define APP_VERSION_MAJOR       0
-#define APP_VERSION_MINOR       5
-#define APP_VERSION_PATCH       1
+#define APP_VERSION_MINOR       6
+#define APP_VERSION_PATCH       0
 
 /* Exported functions prototypes ---------------------------------------------*/
 

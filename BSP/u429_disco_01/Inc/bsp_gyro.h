@@ -4,8 +4,6 @@
   * @brief   板载陀螺仪 L3GD20 的板级接口（绑定 SPI5 与 PC1 片选）。
   ******************************************************************************
   *
-  * @attention B0.6 实现。当前为空接口。
-  *
   * 【为什么分两层】Components/l3gd20/ 只管寄存器（不知道引脚，换板也能用）；
   *   本层只管"接到哪"（CS/SPI/时钟），把前者喂进去。换板只改本层，
   *   换芯片只改 Components。
@@ -33,6 +31,35 @@ extern "C" {
 /** @brief L3GD20 的 WHO_AM_I 寄存器固定值 */
 #define BSP_GYRO_WHO_AM_I_VALUE     0xD4U
 
+/** @brief I3G4250D（E01 板的同系列芯片）的 WHO_AM_I，寄存器兼容 */
+#define BSP_GYRO_WHO_AM_I_I3G4250D  0xD3U
+
+/**
+  * @brief 片选引脚（与 `.ioc` 的 PC1 / NCS_MEMS_SPI 一致），低电平有效
+  * @note  由 CubeMX 初始化为高电平（空闲不选中）。
+  */
+#define BSP_GYRO_CS_PORT            GPIOC
+#define BSP_GYRO_CS_PIN             GPIO_PIN_1
+
+/** @brief SPI 句柄（CubeMX 生成在 spi.c） */
+#define BSP_GYRO_SPI_HANDLE         hspi5
+
+/**
+  * @brief 量程与灵敏度
+  * @note  🔴 **这两个必须成对改**。改成 500dps 却不改系数，读数正好差 2 倍，
+  *        而且看起来"转得挺正常"，只是慢了一半 —— 极难发现。
+  *        250dps: 8.75 mdps/digit（系数 0.00875f），CTRL_REG4 = 0x00
+  *        500dps: 17.5 mdps/digit（系数 0.0175f）， CTRL_REG4 = 0x10
+  */
+#define BSP_GYRO_FS_DPS             250
+#define BSP_GYRO_SENSITIVITY        0.00875f
+
+/**
+  * @brief 输出数据速率
+  * @note  95Hz（CTRL_REG1 的 DR=0011，带宽 12.5Hz），对齐 P1 姿态融合的 100Hz。
+  */
+#define BSP_GYRO_ODR_HZ             95U
+
 /* Exported types ------------------------------------------------------------*/
 
 /**
@@ -54,19 +81,26 @@ typedef struct
 
 /**
   * @brief  初始化陀螺仪：读 WHO_AM_I 验证、配置量程与输出速率
-  * @retval BSP_OK / BSP_ERR_ID（WHO_AM_I 不对）/ BSP_ERR_HAL
+  * @retval BSP_OK / BSP_ERR_ID（WHO_AM_I 不对）/ BSP_ERR_HAL / BSP_ERR_VERIFY
   * @note   读不到 0xD4 是最常见问题，先查：① CS 是否真拉低（PC1）；
   *         ② SPI5 是否已 Init；③ 板上是 L3GD20 还是 I3G4250D（后者 0xD3）。
+  * @note   ⚠️ 必须在 `MX_SPI5_Init()` 之后调用。
   */
 BSP_Status_t BSP_Gyro_Init(void);
 
 /**
   * @brief  读一次三轴角速度
   * @param  data 输出，不能为空
-  * @note   阻塞式读取，约 8 字节 × 8bit / 5.25MHz ≈ 12μs。
+  * @note   阻塞式读取，6 字节连读 / 5.25MHz ≈ 12μs。
   *         需要高采样率时改用中断 + FIFO，那是 P1 的事。
   */
 BSP_Status_t BSP_Gyro_Read(BSP_Gyro_Data_t *data);
+
+/**
+  * @brief  陀螺仪是否已初始化成功
+  * @retval 1 = 可用；0 = 未初始化或初始化失败
+  */
+uint8_t BSP_Gyro_IsReady(void);
 
 #ifdef __cplusplus
 }

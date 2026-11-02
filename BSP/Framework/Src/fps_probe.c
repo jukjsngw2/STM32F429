@@ -46,8 +46,10 @@
 /** @brief 局部刷新测试块尺寸 */
 #define FPS_LOCAL_64_W          64U
 #define FPS_LOCAL_64_H          64U
-#define FPS_LOCAL_TENTH_W       24U     /* 24×320 = 7680 px = 全屏的 10% */
+#define FPS_LOCAL_TENTH_W       24U     /* 24×320 = 7680 px = 全屏的 10%，竖条 */
 #define FPS_LOCAL_TENTH_H       320U
+#define FPS_LOCAL_HBAR_W        240U    /* 240×32 = 7680 px，同样 10%，横条 */
+#define FPS_LOCAL_HBAR_H        32U
 
 /**
   * @brief 每帧交替用的 4 种颜色
@@ -346,6 +348,20 @@ static void fps_render_local_tenth(uint32_t fb, uint16_t color)
     ox = (uint16_t)((ox + FPS_LOCAL_TENTH_W) % (BSP_LCD_WIDTH - FPS_LOCAL_TENTH_W + 1U));
 }
 
+/**
+  * @brief  C-对照：240×32 横条，像素数与竖条完全相同（7680 px）
+  * @note   逐行下移、铺满整个高度 —— 保证 DMA 的起始地址也在变，
+  *         不会因为"总写同一块"而被 SDRAM 行缓冲白送性能。
+  */
+static void fps_render_local_hbar(uint32_t fb, uint16_t color)
+{
+    static uint16_t oy = 0U;
+
+    (void)BSP_LCD_FillRectTo(fb, 0U, oy, FPS_LOCAL_HBAR_W, FPS_LOCAL_HBAR_H, color);
+
+    oy = (uint16_t)((oy + FPS_LOCAL_HBAR_H) % (BSP_LCD_HEIGHT - FPS_LOCAL_HBAR_H + 1U));
+}
+
 /** @brief 开销拆分模式不参与 fps 统计，用空渲染占位 */
 static void fps_render_noop(uint32_t fb, uint16_t color)
 {
@@ -502,11 +518,15 @@ FPS_ProbeResult_t FPS_Probe_Run(FPS_ProbeMode_t mode)
         case FPS_MODE_DMA2D_BLOCKS_64:
             render = fps_render_blocks_64;   dbl = 0U; name = "DMA2D 20blk "; break;
         case FPS_MODE_DMA2D_LOCAL_TENTH:
-            render = fps_render_local_tenth; dbl = 0U; name = "DMA2D 10%   "; break;
+            render = fps_render_local_tenth; dbl = 0U; name = "DMA2D 10% V "; break;
+        case FPS_MODE_DMA2D_LOCAL_HBAR:
+            render = fps_render_local_hbar;  dbl = 0U; name = "DMA2D 10% H "; break;
         case FPS_MODE_DMA2D_OVERHEAD:
             /* 诊断项不测 fps，走独立路径 */
             (void)FPS_Probe_MeasureDma2dOverhead(FPS_LOCAL_64_W, FPS_LOCAL_64_H, 1000U);
             (void)FPS_Probe_MeasureDma2dOverhead(BSP_LCD_WIDTH, BSP_LCD_HEIGHT, 200U);
+            (void)FPS_Probe_MeasureDma2dOverhead(FPS_LOCAL_HBAR_W, FPS_LOCAL_HBAR_H, 1000U);
+            (void)FPS_Probe_MeasureDma2dOverhead(FPS_LOCAL_TENTH_W, FPS_LOCAL_TENTH_H, 1000U);
             return res;
         default:
             render = fps_render_noop;        dbl = 0U; name = "unknown     "; break;
@@ -541,7 +561,8 @@ void FPS_Probe_RunAll(void)
     uint32_t i;
     uint32_t refresh;
 
-    printf("\r\n[FPS] ===== benchmark start (6 modes x 10s) =====\r\n");
+    printf("\r\n[FPS] ===== benchmark start (%u modes x 10s) =====\r\n",
+           (unsigned)FPS_MODE_COUNT);
 
     /* 🔴 计时源自检必须先做，且结论要打出来。
      *    App 阶段调过 FreeRTOS API 后中断被关，HAL_GetTick() 会冻住；
@@ -580,8 +601,19 @@ void FPS_Probe_RunAll(void)
            (unsigned long)(r[3].fps_x10 / 10U), (unsigned long)(r[3].fps_x10 % 10U));
     printf("[FPS] DMA2D 20blk  : %lu.%lu fps  (20 blocks of 64x64 = full screen)\r\n",
            (unsigned long)(r[4].fps_x10 / 10U), (unsigned long)(r[4].fps_x10 % 10U));
-    printf("[FPS] DMA2D 10%%    : %lu.%lu fps\r\n",
+    printf("[FPS] DMA2D 10%% V  : %lu.%lu fps  (24x320 = 7680 px)\r\n",
            (unsigned long)(r[5].fps_x10 / 10U), (unsigned long)(r[5].fps_x10 % 10U));
+    printf("[FPS] DMA2D 10%% H  : %lu.%lu fps  (240x32 = 7680 px, same pixel count)\r\n",
+           (unsigned long)(r[6].fps_x10 / 10U), (unsigned long)(r[6].fps_x10 % 10U));
+
+    /* 形状对照：像素数相同、只有 stride 不同。倍数 >2 就足以证明
+     * 瓶颈在 OutputOffset 引起的 SDRAM 行激活开销，而不是像素搬运本身。 */
+    if ((r[6].fps_x10 > 0U) && (r[5].fps_x10 > 0U))
+    {
+        printf("[FPS] shape ratio H/V = %lu.%lu x  (same 7680 px, stride 0 vs 216)\r\n",
+               (unsigned long)(r[6].fps_x10 / r[5].fps_x10),
+               (unsigned long)(((r[6].fps_x10 * 10U) / r[5].fps_x10) % 10U));
+    }
 
     /* 结论性提示：把"测得最快"和"屏刷新率上限"放在一起看 */
     if (refresh > 0U)

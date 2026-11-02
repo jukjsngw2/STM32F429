@@ -56,7 +56,20 @@ typedef enum
       *        分块刷满一屏才有"局部刷新能不能撑住 UI"的可比性。
       */
     FPS_MODE_DMA2D_BLOCKS_64,
-    FPS_MODE_DMA2D_LOCAL_TENTH,   /**< DMA2D 局部 24×320（占全屏 10%） */
+    FPS_MODE_DMA2D_LOCAL_TENTH,   /**< DMA2D 局部 24×320 竖条（占全屏 10%） */
+
+    /**
+      * @brief  DMA2D 局部 240×32 横条（占全屏 10%，与上一项同像素数）
+      * @note   这一项存在的唯一目的是**做对照**：与 24×320 像素数完全相同
+      *         （都是 7680 px），差别只在形状。
+      *
+      *         🔴 若横条与竖条耗时差得多，说明瓶颈不是像素数而是
+      *            `OutputOffset` —— DMA2D 写完一行要跳过 (240-w) 个像素
+      *            才接下一行。w=24 时每写 24 px 跳 216 px，SDRAM 的行激活
+      *            被打断 10 次才凑满一屏宽度；w=240 时 stride 连续，
+      *            一次行激活能连写一整行。
+      */
+    FPS_MODE_DMA2D_LOCAL_HBAR,
 
     /**
       * @brief DMA2D 单次调用开销拆分（诊断专用）

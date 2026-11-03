@@ -1,7 +1,7 @@
 # STM32F429 Discovery · 四大进阶项目路线图
 
-> **当前状态**：**B0 基建已完成**（B0.7e，commit `ffa1d69`）。CPU 定在 **168MHz**，工具链 **VS Code + CMake + Ninja**。
-> 陀螺仪界面已上板运行：三轴 bar + 300 点 chart，零偏开机自动标定，静置三轴均值归零。
+> **当前状态**：**B0 基建已完成**（B0.8，commit `de19875`），**G1 判据 9/9 全部通过**。CPU 定在 **168MHz**，工具链 **VS Code + CMake + Ninja**。
+> 陀螺仪界面已上板运行：三轴 bar + 300 点 chart，零偏开机自动标定，静置三轴均值归零；HardFault 现场捕获已验证。
 
 ---
 
@@ -99,7 +99,7 @@ B0 基建 ──→ P1 姿态仪 ──→ P2 游戏机 ──→ P3 USB 复合 
 
 | 项 | 值 | 备注 |
 |---|---|---|
-| 最新里程碑 | **B0.7e**（commit `ffa1d69`） | 零偏标定 + raw 直通修复 |
+| 最新里程碑 | **B0.8**（commit `de19875`） | HardFault 捕获验证 + **G1 判据 9/9 通过** |
 | CPU | 168 MHz | PLLM=4 / PLLN=168 / PLLP=2 / **PLLQ=7** → USB 48.000 MHz |
 | LVGL | v8.3.11 | 池 512 KB @ `0xD0200000`（SDRAM），draw_buf 2×240×40 |
 | LTDC 像素时钟 | 6.00 MHz | 271 Hz 刷新，远超 ILI9341 规格，暂不动 |
@@ -159,13 +159,16 @@ B0 基建 ──→ P1 姿态仪 ──→ P2 游戏机 ──→ P3 USB 复合 
 
 ## 8. 下一步
 
-**B0 已完成**，当前在 B0 → P1 的过渡期。三条可选路线：
+**B0 已全部闭合**（G1 判据 9/9），当前是 P1 的起点。两条可选路线：
 
 | 路线 | 内容 | 说明 |
 |---|---|---|
 | **① 进 P1**（推荐） | TIM6 200Hz 硬采样 + 角度积分 + 零速检测 | 第一个能看出漂移的阶段，滤波器参数第一次有客观判据 |
 | ② 应用化 Launcher | 主屏图标 + 多屏切换 | 三个接缝已预留（`App_UI_GetScreen` / `g_app_foreground` / 独立 screen 改造点） |
-| ③ 清尾 | 删 `App_LVGL_SmokeTest()`、补 HardFault 注入测试 | G1 判据 5、6 尚未验证 |
+
+**P1 的首个决策点**：采样用**中断**还是 **DMA**。当前 190Hz、每帧 6 字节（1.2 KB/s），
+两种都够用；倾向中断（实现简单、时间戳准），等接 MPU6050 做融合、需要更高采样率时再上 DMA。
 
 P1 的细节 → [docs/projects/P1-imu-attitude.md](docs/projects/P1-imu-attitude.md)
 零偏标定怎么做的、踩过哪些坑 → [docs/projects/B0-bsp.md](docs/projects/B0-bsp.md) §7.11
+HardFault 现场捕获与 G1 判据 → [docs/projects/B0-bsp.md](docs/projects/B0-bsp.md) §8.3 / §11

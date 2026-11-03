@@ -62,19 +62,43 @@ extern "C" {
 
 /**
   * @brief 一次陀螺仪采样，供 UI 绘制
-  * @note  🔴 用 int16 存 **原始 LSB**，不存 dps 浮点：
+  * @note  🔴 用 int16 存 **LSB**，不存 dps 浮点：
   *        ① chart 只吃整数，没必要走浮点再转回来；
   *        ② bar 的 range 直接设成 ±满量程 LSB（250dps / 0.00875 = 28571），
   *           省掉一次除法；
   *        ③ 结构体 8 字节，写入是两次 32 位存储，不会有撕裂。
+  *
+  * @note  🔴 三个字段是**已扣零偏**的值（B0.7e 修正）。
+  *        在 B0.7d 里这里存的是 raw_*，结果就是"界面标题写着 CAL，
+  *        显示的却是未扣零偏的原始数据"。那个错当时看不出来，因为零偏恒为 0。
   */
 typedef struct
 {
-    int16_t x;          /**< 原始角速度，LSB，1 LSB = 0.00875 dps @250dps 量程 */
+    int16_t x;          /**< 角速度 LSB（已扣零偏），1 LSB = 0.00875 dps @250dps */
     int16_t y;
     int16_t z;
     uint8_t valid;      /**< 1 = 本次读成功；0 = SPI 失败，UI 保持上一帧 */
 } App_GyroSample_t;
+
+/* Exported types ------------------------------------------------------------*/
+
+/**
+  * @brief 零偏标定结果的两态，只用于标题行显示
+  * @note  ⚠️ 与 BSP_Gyro_Bias_t.valid 不是一回事：这里表达的是"UI 该说什么"，
+  *        不是"标定算法的判定结果"。分开定义是为了让 UI 层不依赖 BSP 的错误码。
+  *
+  * @note  🔴 曾经有一个 APP_UI_CAL_RUNNING（标定中）状态，已删除：
+  *        标定是 App_Main() 内的阻塞调用，此时调度器还没启动、屏幕一帧都没刷过，
+  *        而真正的出图链路（lv_timer_handler → refr → flush_cb）跑在
+  *        AppHeartTask 里。所以设成 RUNNING 之后到设成 DONE 之间**没有任何刷新**，
+  *        用户永远看不到那行字 —— 第一次上屏时它已经是 CAL 了。
+  *        要做真进度提示，得把标定拆成分段非阻塞状态机（P1）。
+  */
+typedef enum
+{
+    APP_UI_CAL_DONE    = 0,     /**< 标定成功，显示 "CAL" */
+    APP_UI_CAL_FAILED  = 1,     /**< 标定失败，显示 "RAW"（读数是原始值） */
+} App_UI_CalState_t;
 
 /* Exported variables --------------------------------------------------------*/
 
@@ -139,6 +163,23 @@ uint8_t App_UI_Create(void);
   *            （除非走"销毁重建"路线，那需要同时把 App_UI_Create 改成可重入）。
   */
 lv_obj_t *App_UI_GetScreen(void);
+
+/**
+  * @brief  更新标题行末尾的标定状态文字
+  * @param  state APP_UI_CAL_DONE / APP_UI_CAL_FAILED
+  *
+  * @note   【作用】只改标题那个 label 的文字（"CAL" / "RAW"），
+  *         让"零偏到底扣了没有"在不接串口时也能看出来。
+  *
+  * @note   【LVGL 调用场景】app_main.c 里标定完成后调一次，此时调度器未启动、
+  *         一帧都还没刷。lv_label_set_text_fmt 内部会 lv_obj_invalidate 标脏，
+  *         真正出现在屏上要等 AppHeartTask 第一次 lv_timer_handler()。
+  *         所以这个调用**必须在 App_UI_Create() 之后**，否则 s_title 还是 NULL。
+  *
+  * @note   ⚠️ 界面未创建时静默返回，不报错 —— 开机路径上不值得为
+  *            一个纯装饰性更新增加失败分支。
+  */
+void App_UI_SetCalibState(App_UI_CalState_t state);
 
 /**
   * @brief  把最近一次陀螺仪采样推给界面（内部按 APP_UI_SAMPLE_MS 节流）

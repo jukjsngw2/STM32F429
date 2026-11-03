@@ -321,6 +321,67 @@ App_Status_t App_Init(void)
     (void)BSP_LCD_Clear(BSP_COLOR_BLACK);
 #endif
 
+    /* ---- 陀螺仪零偏标定（B0.7e）----
+     * 🔴 位置：LVGL 之前、触摸校准之后。
+     *
+     *    【为什么在 LVGL 之前】标定阻塞约 1.2 秒。屏还黑着时用户只会觉得
+     *    "开机慢一点"；屏亮着而数字不动，看起来就是死机。曾试过挪到界面建好
+     *    之后并配一个 "CALIBRATING..." 提示，结论是**做不到**：
+     *    lv_label_set_text 只标脏区，真正出图靠 lv_timer_handler() →
+     *    refr 定时器 → flush_cb，而这三步跑在 AppHeartTask 里；
+     *    调度器要等 App_Main() 返回才启动，标定却在 App_Main() 内部阻塞。
+     *    于是 CALIBRATING 存在的时间是 0 微秒 —— 第一次刷新时已经变成 CAL。
+     *    要做真进度提示，得把标定拆成分段非阻塞状态机（P1 的事）。
+     *
+     *    【为什么之前的"温漂"结论是错的】曾把三轴残余 0.3dps 归因于
+     *    标定与工作时刻的芯片温差，其实根因是 app_tasks.c 把 raw_* 直接
+     *    当 UI 数据用（没扣零偏），零偏标定从没生效过。修掉那个 bug 后，
+     *    静置均值三轴归零（X +0.003 / Y +0.023 / Z +0.035，95%CI 全部跨 0），
+     *    **与标定放在哪一步无关**。
+     *
+     * 🔴 顺序约束：
+     *   ① 必须在 BSP_Gyro_Init 之后 —— 寄存器没配好，读出来的是垃圾；
+     *   ② 必须在调度器启动之前 —— 内部用 BSP_DelayMs 阻塞延时；
+     *   ③ 必须在触摸校准之后 —— 校准要独占 CPU 和触摸，不能和标定抢。
+     *
+     * ⚠️ 失败不中断开机（BSP_ERR_VERIFY 时零偏置 0，姿态会稍漂）：
+     *    宁可漂一点，也不要上电停在黑屏上。
+     * ⚠️ 标定期间板子必须静止 —— 屏黑着，用户不会去晃，反而是天然的静置窗口。 */
+    {
+        BSP_Gyro_Bias_t bias;
+        float probe[3];
+
+        if (BSP_Gyro_Calibrate(&bias) == BSP_OK)
+        {
+            printf("[APP] GYRO  : bias calibrated (round %u)\r\n",
+                   (unsigned)bias.rounds);
+
+            /* ---- 标定后立刻复测一次（0.6s / 100 点），**只做诊断，不修正** ----
+             * 🔴 这里有个反直觉的结论，是被实测数据逼出来的：
+             *    复测值会**等于零偏本身**（实测差 6 mdps，小于 1 个 LSB），
+             *    因为 BSP_Gyro_SampleRaw 返回的是**原始**均值，不减零偏。
+             *    曾经据此判断"标定没扣干净"，于是把复测值叠进零偏做二次修正 ——
+             *    这是错的：叠完零偏正好翻倍（Y 轴 -0.639 → -1.278），
+             *    因为那个值本来就是零偏，减两次。
+             *
+             *    正确的读法是：复测值 ≈ 标定值 恰恰**证明标定可信** ——
+             *    零偏在秒级尺度上稳定可重复，一次标定就够，不需要反复校。
+             *
+             * ⚠️ 若复测值与标定值差得远（比如差 1+ dps），才说明标定期板子被碰了，
+             *    或者 SPI 读取有问题。这是一个"标定可信度"指标，不是残余量。 */
+            if (BSP_Gyro_SampleRaw(100U, probe) == BSP_OK)
+            {
+                printf("[APP] GYRO  : re-probe %+.3f %+.3f %+.3f dps "
+                       "(expect ~= bias, diff = trust)\r\n",
+                       (double)probe[0], (double)probe[1], (double)probe[2]);
+            }
+        }
+        else
+        {
+            printf("[APP] GYRO  : bias calibration failed, using 0\r\n");
+        }
+    }
+
     /* ---- LVGL 初始化（B0.7）----
      * 顺序约束（三条都是硬要求）：
      *   ① 在 BSP_LCD_Init 之后 —— draw_buf 虽在内部 SRAM，但 LVGL 堆
@@ -352,6 +413,20 @@ App_Status_t App_Init(void)
         return APP_ERR_INIT;
     }
     printf("[APP] UI     : OK (gyro bars + chart)\r\n");
+
+    /* ---- 把标定结果显示到标题行 ----
+     * ⚠️ 必须在 App_UI_Create() 之后 —— 标题 label 是那时才建出来的。
+     * ⚠️ 必须在调度器启动之前 —— 靠主上下文独占 LVGL（此时无并发）。
+     * 标定本身早在 LVGL 之前就做完了，这里只是把结果抄到屏幕上。
+     * 没有这一步，标题会一直显示 App_UI_Create 里预置的 "RAW"，
+     * 而实际上零偏可能已经扣好了 —— 屏幕在骗人。 */
+    {
+        BSP_Gyro_Bias_t bias;
+
+        (void)BSP_Gyro_GetBias(&bias);
+        App_UI_SetCalibState((bias.valid != 0U) ? APP_UI_CAL_DONE
+                                                : APP_UI_CAL_FAILED);
+    }
 
     printf("[APP] ---- init done ----\r\n");
 

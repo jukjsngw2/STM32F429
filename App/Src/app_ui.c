@@ -111,6 +111,9 @@ static lv_obj_t *s_screen = NULL;
 static lv_obj_t *s_bar[UI_AXIS_NUM];
 static lv_obj_t *s_val[UI_AXIS_NUM];
 
+/** @brief 标题行 label。单独存起来，因为它是**唯一**在界面建好之后还会变文字的控件 */
+static lv_obj_t *s_title = NULL;
+
 /** @brief 曲线对象与它的三条数据序列 */
 static lv_obj_t          *s_chart;
 static lv_chart_series_t *s_ser[UI_AXIS_NUM];
@@ -212,9 +215,9 @@ static void ui_make_card(uint8_t idx, const char *name, uint32_t col)
 }
 
 /**
-  * @brief  把一个 LSB 原始值格式化成 "+1.41" / "-0.52" 这样的定宽字符串
+  * @brief  把一个 LSB 值格式化成 "+1.41" / "-0.52" 这样的定宽字符串
   * @param  buf  输出缓冲，至少 10 字节
-  * @param  raw  原始角速度（LSB）
+  * @param  lsb  角速度（LSB）。⚠️ 是 g_gyro_sample 里的值，**已扣零偏**
   *
   * @note   【作用】整数域拆位格式化，产出立刻可以喂给 lv_label_set_text。
   *
@@ -229,9 +232,9 @@ static void ui_make_card(uint8_t idx, const char *name, uint32_t col)
   *         -57 % 100 = -57，直接打印会变成 "-0.-57"。
   *         所以符号单独处理：整数部分负责 "-"，小数部分永远取绝对值。
   */
-static void ui_fmt_dps(char *buf, int16_t raw)
+static void ui_fmt_dps(char *buf, int16_t lsb)
 {
-    int32_t m = (int32_t)((float)raw * BSP_GYRO_SENSITIVITY * 100.0f);
+    int32_t m = (int32_t)((float)lsb * BSP_GYRO_SENSITIVITY * 100.0f);
     int32_t a;
     const char *sign;
 
@@ -276,7 +279,6 @@ static void ui_fmt_dps(char *buf, int16_t raw)
   */
 uint8_t App_UI_Create(void)
 {
-    lv_obj_t *title;
     lv_obj_t *chart;
     lv_obj_t *root;         /* 🅿️ 本应用的根屏幕，由 App_UI_GetScreen 决定 */
     uint8_t  i;
@@ -308,13 +310,25 @@ uint8_t App_UI_Create(void)
      * 表现为在 card 上拖动时整个界面跟着晃。 */
     lv_obj_clear_flag(root, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* ---- 标题行：量程 + 采样周期，一眼确认配置生效 ---- */
-    title = lv_label_create(root);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_set_style_text_color(title, lv_color_hex(UI_COL_DIM), LV_PART_MAIN);
-    lv_label_set_text_fmt(title, "GYRO   +/-%d dps   %dms",
-                          (int)BSP_GYRO_FS_DPS, (int)APP_UI_SAMPLE_MS);
-    lv_obj_set_pos(title, UI_CARD_X, 4);
+    /* ---- 标题行：量程 + 采样周期 + 零偏标定状态 ----
+     * 🔴 标定状态必须显示出来，否则"标定到底生效了没有"只能靠串口日志判断，
+     *    而串口在拔掉 VCP 时就看不见了。显示 "CAL" 表示零偏已扣除，
+     *    "RAW" 表示标定失败、读数是原始值（静止时数值不会归零）。
+     *
+     * ⚠️ 这里先写 "RAW" 是**占位**：标定其实早在 LVGL 初始化之前就做完了
+     *    （见 app_main 的调用顺序），但那时还没有 label 可写。
+     *    所以 App_UI_Create 建完标题后，app_main 立刻调一次
+     *    App_UI_SetCalibState() 把真实结果填进去。
+     *    占位值在第一次 flush 之前就会被覆盖，屏幕不会闪一下 RAW ——
+     *    但若哪天忘了调 SetCalibState，屏幕就会**一直显示 RAW**，
+     *    明明零偏已经扣好了。这是个会骗人的默认值，改代码时留意。 */
+    s_title = lv_label_create(root);
+    lv_obj_set_style_text_font(s_title, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_title, lv_color_hex(UI_COL_DIM), LV_PART_MAIN);
+    lv_label_set_text_fmt(s_title, "GYRO  +/-%ddps  %dms  %s",
+                          (int)BSP_GYRO_FS_DPS, (int)APP_UI_SAMPLE_MS,
+                          "RAW");
+    lv_obj_set_pos(s_title, UI_CARD_X, 4);
 
     /* ---- 三张轴卡片 ---- */
     ui_make_card(UI_AXIS_X, "X", UI_COL_X);
@@ -365,6 +379,40 @@ uint8_t App_UI_Create(void)
             (unsigned)APP_UI_CHART_POINTS, (int)UI_RAW_CHART_RANGE);
 
     return 0U;
+}
+
+/**
+  * @brief  更新标题行末尾的标定状态文字
+  * @param  state  APP_UI_CAL_DONE / APP_UI_CAL_FAILED
+  *
+  * @note   【作用】把标题改成 "CAL"（零偏已生效）或 "RAW"（标定失败，读原始值）。
+  *         只重写一个 label 的文字，不动对象树、不动其它控件。
+  *
+  * @note   【在 LVGL 中的调用场景】app_main.c 里标定完成后调一次，
+  *         都在调度器启动之前 —— 此时屏虽已建好但**一帧都还没刷**，
+  *         所以严格说这次调用改的是"第一次显示出来时就是什么"。
+  *         真正让改后的文字出现在屏上，是之后 AppHeartTask 里的
+  *         lv_timer_handler() → refr 定时器 → flush_cb 那一条链路。
+  *
+  * @note   🔴 不要试图在这里做"标定中"的进度提示：标定是阻塞调用，
+  *         期间不会有 lv_timer_handler，屏幕上什么都不会变（详见 app_ui.h 的说明）。
+  *
+  * @note   ⚠️ 必须在 LVGL 所在任务之外调用时保证 LVGL 已被独占 ——
+  *         调度器未启动时天然满足（只有主上下文在跑）。
+  */
+void App_UI_SetCalibState(App_UI_CalState_t state)
+{
+    const char *tag;
+
+    if ((s_ui_ready == 0U) || (s_title == NULL))
+    {
+        return;         /* 界面没建（LVGL 初始化失败），静默退出 */
+    }
+
+    tag = (state == APP_UI_CAL_DONE) ? "CAL" : "RAW";
+
+    lv_label_set_text_fmt(s_title, "GYRO  +/-%ddps  %dms  %s",
+                          (int)BSP_GYRO_FS_DPS, (int)APP_UI_SAMPLE_MS, tag);
 }
 
 /**

@@ -90,6 +90,18 @@ static StackType_t  s_key_stack[APP_TASK_STACK_KEY_WORDS];
 static StackType_t  s_heart_stack[APP_TASK_STACK_HEART_WORDS];
 static StackType_t  s_touch_stack[APP_TASK_STACK_TOUCH_WORDS];
 
+/**
+  * @brief 零偏（原始 LSB），开机标定后取一次，之后只读
+  * @note  🔴 **必须有这一份缓存**，不能每拍去调 BSP_Gyro_GetBiasLsb：
+  *        B0.7d 的 bug 正是出在这里 —— 当时直接把 g.raw_* 存进 g_gyro_sample，
+  *        raw 是"芯片输出了什么"，**没有扣零偏**，于是界面标题写着 CAL、
+  *        显示的数字却是 RAW。零偏标定本身一直是对的（BSP_Gyro_Read 的 *_dps
+  *        确实扣了），只是 UI 那条路径拿的是 raw，把标定结果整个绕过去了。
+  *
+  *        B0.7e 之前的版本看不出这个错，因为那时零偏恒为 0，raw 与扣过的值相等。
+  */
+static int32_t s_bias_lsb[3] = { 0, 0, 0 };
+
 /* Private function prototypes -----------------------------------------------*/
 
 static uint8_t app_task_is_ready(osThreadId id, const char *name);
@@ -303,12 +315,13 @@ void StartAppHeartTask(void const *argument)
 
             if (BSP_Gyro_Read(&g) == BSP_OK)
             {
-                /* 🔴 换算不出浮点：UI 端按原始 LSB 画条和曲线，
-                 *    只在 label 文本上转成 dps。这里存 raw_* 而不是 *_dps，
-                 *    省掉一次 float 乘法 ×3。 */
-                g_gyro_sample.x     = g.raw_x;
-                g_gyro_sample.y     = g.raw_y;
-                g_gyro_sample.z     = g.raw_z;
+                /* 🔴 存**扣过零偏**的 LSB，不是 raw_*。
+                 *    这一点踩过坑：B0.7d 存的是 raw_*，导致界面上的 bar/chart/数值
+                 *    全部是未扣零偏的原始值，标定结果根本没进 UI（标题却显示 CAL）。
+                 *    现在减一次整数零偏，raw_* 仍然留在 BSP_Gyro_Data_t 里作诊断凭证。 */
+                g_gyro_sample.x     = (int16_t)((int32_t)g.raw_x - s_bias_lsb[0]);
+                g_gyro_sample.y     = (int16_t)((int32_t)g.raw_y - s_bias_lsb[1]);
+                g_gyro_sample.z     = (int16_t)((int32_t)g.raw_z - s_bias_lsb[2]);
                 g_gyro_sample.valid = 1U;
             }
             else
@@ -336,7 +349,10 @@ void StartAppHeartTask(void const *argument)
 
         /* 陀螺仪串口日志 1s 一行。带 + 号便于转板子时看方向是否符合右手系。
          * 🅿️ 同样受前台状态约束：不在陀螺仪应用里就别刷这行日志，
-         *    否则将来加了别的应用，串口会被无关数据淹掉。 */
+         *    否则将来加了别的应用，串口会被无关数据淹掉。
+         * 🔴 打印的是 g_gyro_sample（**已扣零偏**），与界面显示同源。
+         *    B0.7e 之前这里打的是 raw，静止时能看到 -0.6 dps 之类的固定偏移，
+         *    容易被误判成"标定失效"，其实只是这一行没扣零偏。 */
         if ((g_app_foreground == APP_FG_GYRO) && ((beat % GYRO_LOG_TICKS) == 0U))
         {
             APP_Printf("[GYRO] %+8.2f %+8.2f %+8.2f dps\r\n",
@@ -447,6 +463,13 @@ uint8_t App_TasksCreate(void)
   */
 App_Status_t App_StartTasks(void)
 {
+    /* ---- 取一次零偏缓存（此时标定已完成，见 app_main 的调用顺序）----
+     * 🔴 位置必须在这里而不是任务里：任务启动后 s_bias_lsb 只读，
+     *    放在任务第一句也能工作，但那时采样可能已经跑过一拍，
+     *    会出现"第一帧还没扣零偏"的瞬间。放在这最干净。
+     * ⚠️ 取不到（陀螺仪没初始化）不报错：零偏保持全 0，行为等同未标定。 */
+    (void)BSP_Gyro_GetBiasLsb(s_bias_lsb);
+
     if ((app_task_is_ready(AppKeyTaskHandle,   APP_TASK_NAME_KEY)   == 0U) ||
         (app_task_is_ready(AppHeartTaskHandle, APP_TASK_NAME_HEART) == 0U) ||
         (app_task_is_ready(AppTouchTaskHandle, APP_TASK_NAME_TOUCH) == 0U))

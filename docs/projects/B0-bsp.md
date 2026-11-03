@@ -958,6 +958,50 @@ HAL_DMA2D_Start(&hdma2d, (uint32_t)src, dst, w, h);
 | `OOR` 没设 | 逐行累进错位 |
 | `NLR` 高低位写反 | 只画一个像素或越界 |
 
+#### 坑 5：`LV_USE_GPU_STM32_DMA2D=1` 会让 `blend_mode != NORMAL` 悄悄掉回 CPU
+
+打开 DMA2D 后，LVGL 会接管整个绘制上下文（`lv_hal_disp.c:104`）：
+
+```c
+#elif LV_USE_GPU_STM32_DMA2D
+    driver->draw_ctx_init = lv_draw_stm32_dma2d_ctx_init;
+```
+
+这个模块把 `draw_ctx->blend` 换成 DMA2D 版本，但第一行就是一个**静默回退**：
+
+```c
+/* lv_gpu_stm32_dma2d.c:143 */
+if(dsc->blend_mode != LV_BLEND_MODE_NORMAL) {
+    lv_draw_sw_blend_basic(draw_ctx, dsc);   /* ← 掉回 CPU，没有任何日志 */
+    return;
+}
+```
+
+**好消息**：`draw_ctx->buf` 仍指向 `s_buf1/s_buf2`，不是直接写帧缓冲，**双缓冲没被打穿**。
+
+**要记住的**：P1/P2 做辉光、叠加曲线之类用到 `LV_BLEND_MODE_ADDITIVE` 的效果时，那部分完全不享受 DMA2D。**如果发现某个控件特别慢，先查它的 `blend_mode`**，别去怀疑 SDRAM 带宽。
+
+#### 坑 6：flush 的 `avg` 平均值会骗人，要看分块逻辑
+
+`flush_cb` 拿到的区域高度不是固定的 40 行，而是由 `lv_refr.c` 现算：
+
+```c
+/* lv_refr.c:663 -> get_max_row() */
+int32_t max_row = (uint32_t)disp->driver->draw_buf->size / area_w;
+```
+
+`draw_buf->size` 是**单块像素数**（本工程 240×40 = 9600），所以：
+
+| 失效区宽度 | `max_row` | 单次实际搬运 | DMA2D 理论耗时 |
+|---:|---:|---:|---:|
+| 240（整行） | 40 | 9600 px | 136 µs |
+| 120 | 80 → 截到区高 | 4800 px | 71 µs |
+| 60 | 160 → 截到区高 | 2400 px | 38 µs |
+
+`avg` 是所有 flush 的算术平均，**混合了不同大小的块**。所以它既不能代表最坏情况，也不能拿来和别的工程横向比。
+
+> **正确用法**：`avg` 只看趋势（改配置前后对比），要算实际带宽必须分块统计像素数。本工程 `s_flush_cnt/s_flush_us` 只累计了次数和总时长，**没累计像素数** —— P1 若要精确定量，需再加一个 `s_flush_px` 计数器。
+
 ### 7.7 引入 LVGL 后的资源占用
 
 | 项 | 引入前 | 引入后 | 增量 |
@@ -968,17 +1012,69 @@ HAL_DMA2D_Start(&hdma2d, (uint32_t)src, dst, w, h);
 
 RAM 增量主要是两块 draw_buf（各 19,200 B），与设计吻合。**内部 SRAM 还剩 108KB**，够 P1 阶段用。
 
+**B0.7b 配置回正后的最终数字**（池移 SDRAM + DMA2D 开，commit `4605d99`）：
+
+| 项 | 排查期临时配置 | **最终配置** | 变化 |
+|---|---:|---:|---:|
+| FLASH | 328,288 B | **330,480 B (15.76%)** | +2.2 KB（DMA2D 模块） |
+| RAM | 150,776 B | **85,240 B (43.36%)** | **−65,536 B** |
+| LVGL 池位置 | 内部 SRAM 64KB | **SDRAM 512KB @ `0xD0200000`** | 容量 ×8 |
+| `LV_USE_GPU_STM32_DMA2D` | 0 | **1** | — |
+
+RAM 减少的 65,536 B 正好等于原来内部 SRAM 里那块 64KB 静态池数组，**一个字节不差**，可作为"池确实搬走"的间接验证。
+池改用 SDRAM 后 heart 栈余量从 1664 B 升到 **1740 B**（+76 B），这是 SDRAM 读写正确的第二重证据 —— 池若读回垃圾，`lv_timer_handler` 遍历对象树时必然崩栈。
+
+**flush 实测**（240×40 双缓冲，DMA2D M2M）：
+
+| 配置 | flush `avg` |
+|---|---:|
+| CPU `memcpy` 搬运（排查期） | 100 多 µs |
+| **DMA2D M2M（最终）** | **80 µs** |
+
+> ⚠️ 这 80 µs **不能**直接除以 9600 px 算带宽。原因见 §7.6 坑 6：实际单次搬运的像素数由失效区宽度决定，`avg` 是混合平均。
+
 ### 7.8 剩余工作
 
 | 步骤 | 内容 | 验收 |
 |---|---|---|
-| B0.7c | 触摸输入驱动（`lv_indev_drv_t` + `read_cb`） | 触点能按到按钮 |
+| ~~B0.7c~~ | ✅ 触摸输入驱动（`lv_indev_drv_t` + `read_cb`），见 §7.9 | 点 TAP ME 按钮变红/绿 + 串口 `UI: btn clicked #n` |
 | B0.7d | 陀螺仪界面（arc 仪表 + chart 曲线） | 转动板子指针跟动 |
-| **上板实测** | **烧录验证 + 看 UI 任务栈余量** | 栈余 ≥512B；flush 平均 <500µs |
+| ~~上板实测~~ | ✅ 已完成：栈余 key 548 / heart **1740** / touch 496 B；flush avg **80 µs** | 全部达标 |
 | 收尾 | 关掉 `App_LVGL_SmokeTest()` | — |
 
 > 🔴 **上板第一件事看 `alive` 日志里 heart 栈余量。**
 > 社区有大量"FreeRTOS 下 LVGL 栈不够直接 HardFault"的案例，而且不是栈溢出检测能报出来的，是直接跑飞。本任务 2080B 是估算值，低于 512B 就加大 `APP_TASK_STACK_HEART_BYTES`。
+> **P1 加 chart 曲线前必须再测一次** —— chart 的绘制栈开销比现在的三个色块大得多。
+
+### 7.9 触摸接入 LVGL：为什么要经过一个全局变量中转
+
+**架构**（三段分离，缺一不可）：
+
+```
+STMPE811 ──I2C3──▶ AppTouchTask ──▶ g_touch_point ──▶ lvgl_indev_read_cb ──▶ LVGL
+                    （BSP_Touch_Read）   全局结构体       （AppHeartTask 里跑）
+```
+
+**为什么不直接在 `read_cb` 里读 I2C**：
+
+`read_cb` 由 `lv_timer_handler()` 调用，也就是**跑在 AppHeartTask 上下文**里。而 `BSP_Touch_Read()` 单次约 1ms，内含最多 4ms 的卡死检测忙等。放进去等于每 30ms 卡住渲染任务 1~5ms，界面帧率直接塌掉。
+
+**为什么不用队列/信号量**：
+
+单生产者单消费者，且三个字段分别是 8/16 位，读写天然原子。中途可能会读到"x 已更新、pressed 还没变"的组合，LVGL 会当成一次坐标抖动吞掉，最多错一帧。
+
+> ⚠️ **写入顺序有讲究**：必须先写 `x`/`y`，**最后**写 `pressed = 1`。反过来会出现"pressed=1 但坐标还是上一次的值"，按钮会闪一下旧位置。
+
+**🔴 `read_cb` 的两个硬约定**：
+
+| 约定 | 违反的后果 |
+|---|---|
+| 松手时**坐标必须保留最后值**，只把 `state` 改成 `LV_INDEV_STATE_RELEASED` | 清零坐标会让 LVGL 把抬起判定到 (0,0)，`LV_EVENT_CLICKED` 永远不触发 |
+| `read_cb` 里**不能有任何阻塞** | 见上，会拖垮帧率 |
+
+**`scroll_limit = 10` 的理由**：LVGL 默认 10。屏只有 240 宽，设大了一般的短拖动就滚不动列表；设小了按按钮时的手指抖动会被误判成滚动，`CLICKED` 丢失。
+
+**旧的画点函数保留但不调用**：`app_touch_draw_mark()` / `app_touch_erase_mark()` 直接写帧缓冲，与 LVGL 局部刷新冲突（LVGL 下一帧就覆盖掉，还和 DMA2D 抢 FMC 总线）。留着是为了在 LVGL 出问题时能绕开它单独验证触摸读点。加了 `__attribute__((unused))` 压掉 `-Wunused-function`。
 
 ---
 

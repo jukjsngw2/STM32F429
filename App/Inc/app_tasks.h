@@ -104,7 +104,6 @@ extern "C" {
 
 /** @brief CubeMX defaultTask 换算后的优先级。改这里前先确认 .ioc 的 Tasks01 优先级 */
 #define APP_TASK_PRIO_DEFAULT_TASK      3U
-
 _Static_assert(APP_TASK_PRIO_KEY   != APP_TASK_PRIO_DEFAULT_TASK,
                "APP_TASK_PRIO_KEY must not be 3 (defaultTask owns it)");
 _Static_assert(APP_TASK_PRIO_HEART != APP_TASK_PRIO_DEFAULT_TASK,
@@ -119,6 +118,27 @@ _Static_assert((APP_TASK_PRIO_KEY   < 7U) &&
                (APP_TASK_PRIO_HEART < 7U) &&
                (APP_TASK_PRIO_TOUCH < 7U),
                "priority must be < configMAX_PRIORITIES (7)");
+
+/* Exported types ------------------------------------------------------------*/
+
+/**
+  * @brief 触摸任务 → LVGL 的输入交接点
+  * @note  单生产者（AppTouchTask）单消费者（LVGL 的 read_cb，跑在 AppHeartTask 里），
+  *        三个字段各自 8/16 位读写是原子的，**不需要临界区**。
+  *        代价是可能读到"x 已更新、pressed 还没更新"的中间态，LVGL 会当成
+  *        一个坐标抖动吞掉（最多错一帧），不影响功能。
+  */
+typedef struct
+{
+    volatile uint16_t x;
+    volatile uint16_t y;
+    volatile uint8_t  pressed;
+} App_TouchPoint_t;
+
+/* Exported variables --------------------------------------------------------*/
+
+/** @brief 当前的触摸点，由 AppTouchTask 写、LVGL 的 read_cb 读 */
+extern App_TouchPoint_t g_touch_point;
 
 /* Exported functions prototypes ---------------------------------------------*/
 

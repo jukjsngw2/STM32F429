@@ -32,6 +32,9 @@ osThreadId AppKeyTaskHandle   = NULL;
 osThreadId AppHeartTaskHandle = NULL;
 osThreadId AppTouchTaskHandle = NULL;
 
+/** @brief 触摸任务写给 LVGL 的当前触点（详见 app_tasks.h 的说明） */
+App_TouchPoint_t g_touch_point = { 0U, 0U, 0U };
+
 /* Private define ------------------------------------------------------------*/
 
 /**
@@ -55,6 +58,8 @@ osThreadId AppTouchTaskHandle = NULL;
 /**
   * @brief 触摸指示方块的边长（像素）
   * @note  取奇数 9 是为了让触点落在方块正中心（-4 ~ +4）。
+  *        ⚠️ 仅 app_touch_draw_mark() 使用，该函数 B0.7c 起已不再调用，
+  *           保留这段是为了随时能把画点逻辑接回去。
   */
 #define TOUCH_MARK_SIZE         9U
 
@@ -76,8 +81,11 @@ static StackType_t  s_touch_stack[APP_TASK_STACK_TOUCH_WORDS];
 
 static uint8_t app_task_is_ready(osThreadId id, const char *name);
 static void    app_key_on_press(void);
-static void    app_touch_draw_mark(uint16_t x, uint16_t y);
-static void    app_touch_erase_mark(uint16_t x, uint16_t y);
+
+/* B0.7c 起不再调用，保留备用。unused 属性只为压掉 -Wunused-function，
+ * 不接回去时不能删——删了就等于把"绕开 LVGL 单独验证触摸"的手段丢了。 */
+static void    app_touch_draw_mark(uint16_t x, uint16_t y) __attribute__((unused));
+static void    app_touch_erase_mark(uint16_t x, uint16_t y) __attribute__((unused));
 
 /* Exported functions --------------------------------------------------------*/
 
@@ -118,10 +126,6 @@ void StartAppKeyTask(void const *argument)
 void StartAppTouchTask(void const *argument)
 {
     BSP_Touch_State_t ts;
-    uint16_t mark_x = 0U;
-    uint16_t mark_y = 0U;
-    uint8_t  drawn  = 0U;
-    uint32_t move_cnt = 0U;      /* 位置变化的次数，日志"画了几次" */
     uint32_t read_cnt = 0U;      /* 读到点的次数，用于误唤醒判定 */
 
     (void)argument;
@@ -138,17 +142,13 @@ void StartAppTouchTask(void const *argument)
             continue;
         }
 
-        APP_Printf("[APP] touch down\r\n");
-
-        move_cnt = 0U;
         read_cnt = 0U;
 
-        /* 按住期间连续读点。
+        /* 按住期间连续读点，只更新 g_touch_point，不再直接写显存。
          *
          * 🔴 必须重试，不能一次读不到就 break：EXTI 在手指接触瞬间触发，
          *    但 TSC_CFG=0x9A（4 次平均 + 500µs 建立 + 500µs 转换）意味着
-         *    一组数据要 2~3ms 才落进 FIFO。边沿刚到时 FIFO 必然是空的，
-         *    不重试就会每次都打印 "0 updates" 且画不出点。
+         *    一组数据要 2~3ms 才落进 FIFO。边沿刚到时 FIFO 必然是空的。
          *
          *    ⚠️ 每轮 `BSP_Touch_Read()` 内含最多 4ms 的卡死检测忙等
          *       （STMPE811 硅缺陷规避），所以 3 轮 ≈ 57ms，抬手判定滞后
@@ -174,34 +174,21 @@ void StartAppTouchTask(void const *argument)
                 break;      /* 连续多次无点 = 真的松开了 */
             }
 
-            read_cnt++;     /* 不能用 move_cnt 判：按住不动时坐标不变，
-                             * move_cnt 第一帧后就不再增长，会被误判成误唤醒 */
+            read_cnt++;     /* 不能用坐标变化判：按住不动时坐标不变，
+                             * 第一次后就不再增长，会被误判成误唤醒 */
 
-            /* 位置变了才重画：擦旧 + 画新。不用整屏清 —— 会闪一下。 */
-            if ((drawn == 0U) || (ts.x != mark_x) || (ts.y != mark_y))
-            {
-                if (drawn != 0U)
-                {
-                    app_touch_erase_mark(mark_x, mark_y);
-                }
-
-                app_touch_draw_mark(ts.x, ts.y);
-                mark_x = ts.x;
-                mark_y = ts.y;
-                drawn  = 1U;
-                move_cnt++;
-            }
+            /* 🔴 先写坐标、最后写 pressed：read_cb 可能在任何时刻被调用，
+             *    这个顺序保证它看到 pressed=1 时 x/y 已经是新值。 */
+            g_touch_point.x       = ts.x;
+            g_touch_point.y       = ts.y;
+            g_touch_point.pressed = 1U;
 
             /* 必须让出 CPU，否则同级任务（心跳）永远轮不上 */
             osDelay(APP_TOUCH_POLL_MS);
         }
 
-        /* ---- 松开：擦掉标记 ---- */
-        if (drawn != 0U)
-        {
-            app_touch_erase_mark(mark_x, mark_y);
-            drawn = 0U;
-        }
+        /* ---- 松开 ---- */
+        g_touch_point.pressed = 0U;
 
         /* 一个点都没读到 = 这次唤醒没有对应的真实触摸，静默丢弃。
          * ⚠️ 不要用 osDelay 补"确认窗口"，那只会把抬手判定拖得更长。 */
@@ -210,8 +197,9 @@ void StartAppTouchTask(void const *argument)
             continue;
         }
 
-        APP_Printf("[APP] touch up (%lu updates, %lu reads)\r\n",
-                   (unsigned long)move_cnt, (unsigned long)read_cnt);
+        APP_Printf("[APP] touch up (%lu reads, last %u,%u)\r\n",
+                   (unsigned long)read_cnt,
+                   (unsigned)g_touch_point.x, (unsigned)g_touch_point.y);
     }
 }
 
@@ -430,6 +418,13 @@ static void app_key_on_press(void)
   * @brief  在触点画一个方块
   * @param  x,y  触点
   * @note   边界夹紧由 BSP_LCD_FillSquare() 负责，触点靠近边缘也不会越界。
+  *
+  * @note   🔴 B0.7c 起**不再调用**，保留仅作备用手段。
+  *         它直接写帧缓冲，与 LVGL 的局部刷新相冲突：LVGL 下一帧会把它
+  *         覆盖掉，同时和 DMA2D 抢 FMC 总线。触摸点位现在走
+  *         `g_touch_point` 交给 LVGL 的 read_cb。
+  *         只在 LVGL 出问题、需要绕开它单独验证"触摸读点通不通"时
+  *         临时在 StartAppTouchTask 里接回去。
   */
 static void app_touch_draw_mark(uint16_t x, uint16_t y)
 {
@@ -438,9 +433,8 @@ static void app_touch_draw_mark(uint16_t x, uint16_t y)
 
 /**
   * @brief  擦掉触点方块（画成黑色）
-  * @note   B0 阶段背景就是纯黑，擦成黑色等价于恢复原样。
-  *         ⚠️ **铺了背景图后这里会留下黑方块**，届时改成从背景缓冲
-  *            DMA2D M2M 拷回，或双缓冲每帧全重绘（LVGL 阶段的事）。
+  * @note   同 app_touch_draw_mark：B0.7c 起不再调用，保留备用。
+  *         ⚠️ 依赖"背景纯黑"这个前提，铺了背景图后会留下黑方块。
   */
 static void app_touch_erase_mark(uint16_t x, uint16_t y)
 {

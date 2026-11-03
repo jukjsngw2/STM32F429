@@ -32,6 +32,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include <stdio.h>
 #include "app_lvgl.h"
+#include "app_tasks.h"          /* g_touch_point：触摸任务 → LVGL 的交接点 */
 #include "bsp_lcd.h"
 #include "bsp_common.h"
 #include "lvgl.h"
@@ -56,6 +57,7 @@ static lv_color_t s_buf2[APP_LVGL_BUF_PX] __attribute__((aligned(32)));
 
 static lv_disp_draw_buf_t s_draw_buf;
 static lv_disp_drv_t      s_disp_drv;
+static lv_indev_drv_t     s_indev_drv;
 
 /** @brief 初始化状态，挡住重复 lv_init（LVGL 对重复 init 的行为是未定义） */
 static uint8_t s_lvgl_ready = 0U;
@@ -66,6 +68,9 @@ static volatile uint32_t s_flush_us   = 0U;
 
 /** @brief 冒烟测试的统计行控件，未创建时为 NULL */
 static lv_obj_t *s_label_stat = NULL;
+
+/** @brief 触摸测试按钮的点击计数 */
+static uint32_t s_btn_clicks = 0U;
 
 /** @brief 统计行上次更新时刻（ms），节流用 */
 static uint32_t s_stat_last_ms = 0U;
@@ -120,6 +125,28 @@ static void lvgl_flush_cb(lv_disp_drv_t *disp_drv, const lv_area_t *area,
     lv_disp_flush_ready(disp_drv);
 }
 
+/**
+  * @brief  触摸输入回调 —— LVGL 每个 LV_INDEV_DEF_READ_PERIOD 调一次
+  * @param  drv   输入设备驱动
+  * @param  data  输出：坐标与按下状态
+  *
+  * @note  🔴 两个约定不能违反：
+  *   ① **松手时坐标必须保留最后的值**，只有 state 变 REL。清零坐标会让
+  *      LVGL 把"抬起"判定到 (0,0)，按钮的 CLICKED 事件就永远不触发。
+  *   ② 本函数在 `lv_timer_handler()` 里被调用，也就是 **AppHeartTask 上下文**，
+  *      **不能有任何阻塞**（I2C 读、osDelay）。所以只拷贝 g_touch_point 的值，
+  *      真正的 I2C 读点由 AppTouchTask 完成。
+  */
+static void lvgl_indev_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
+{
+    (void)drv;
+
+    data->point.x = (lv_coord_t)g_touch_point.x;
+    data->point.y = (lv_coord_t)g_touch_point.y;
+    data->state   = (g_touch_point.pressed != 0U) ? LV_INDEV_STATE_PRESSED
+                                                  : LV_INDEV_STATE_RELEASED;
+}
+
 /* Exported functions --------------------------------------------------------*/
 
 /**
@@ -165,6 +192,21 @@ App_Status_t App_LVGL_Init(void)
         return APP_ERR_INIT;
     }
 
+    /* ---- 触摸输入。必须在显示之后注册：indev 要绑到当前默认屏 ---- */
+    lv_indev_drv_init(&s_indev_drv);
+    s_indev_drv.type    = LV_INDEV_TYPE_POINTER;
+    s_indev_drv.read_cb = lvgl_indev_read_cb;
+
+    /* 拖动超过 10px 才算滚动，否则 LVGL 会把按按钮时的手指抖动
+     * 误判成滚动，导致 CLICKED 事件丢失。屏只有 240 宽，不宜再大。 */
+    s_indev_drv.scroll_limit = 10U;
+
+    if (lv_indev_drv_register(&s_indev_drv) == NULL)
+    {
+        BSP_LOG("LVGL init: indev register failed");
+        return APP_ERR_INIT;
+    }
+
     s_lvgl_ready = 1U;
 
     BSP_LOG("LVGL init ok: v%u.%u.%u, buf %ux%u x2 (%u KB), mem %u KB @0x%08lX",
@@ -193,7 +235,29 @@ uint32_t App_LVGL_Process(void)
 }
 
 /**
-  * @brief  界面冒烟测试：三个色块 + 版本号 + flush 统计
+  * @brief  触摸测试按钮的回调
+  * @note   B0.7c 的验收手段：能触发 CLICKED 就说明整条链路通了 ——
+  *         STMPE811 → 触摸任务 → g_touch_point → indev read_cb → LVGL 事件。
+  *         CLICKED 而非 PRESSED：它要求"按下后在同一控件上抬起"，
+  *         如果坐标换算有偏移，PRESSED 可能误触发而 CLICKED 不会。
+  */
+static void lvgl_test_btn_cb(lv_event_t *e)
+{
+    lv_obj_t *btn = lv_event_get_target(e);
+
+    s_btn_clicks++;
+
+    /* 奇数红 / 偶数绿：肉眼立刻能看出"点到了" */
+    lv_obj_set_style_bg_color(btn,
+                              ((s_btn_clicks & 1U) != 0U) ? lv_palette_main(LV_PALETTE_RED)
+                                                          : lv_palette_main(LV_PALETTE_GREEN),
+                              LV_PART_MAIN);
+
+    BSP_LOG("UI: btn clicked #%u", (unsigned)s_btn_clicks);
+}
+
+/**
+  * @brief  界面冒烟测试：三个色块 + 版本号 + flush 统计 + 触摸测试按钮
   * @note   验证四件事，全部肉眼可判：
   *           ① R/G/B 三色顺序 —— 判字节序与 RGB/BGR 是否正确
   *           ② 方块边缘是否整齐 —— 判 OOR（行偏移）是否设对
@@ -252,6 +316,22 @@ void App_LVGL_SmokeTest(void)
     lv_obj_set_style_text_color(s_label_stat, lv_color_hex(0x00FF88), LV_PART_MAIN);
     lv_label_set_text(s_label_stat, "flush: -");
     lv_obj_set_pos(s_label_stat, 10, 170);
+
+    /* ---- 触摸测试按钮（B0.7c 验收用，收尾时随冒烟测试一起删） ---- */
+    {
+        lv_obj_t *btn = lv_btn_create(scr);
+        lv_obj_t *lbl = lv_label_create(btn);
+
+        lv_obj_set_pos(btn, 60, 230);
+        lv_obj_set_size(btn, 120, 50);
+        lv_obj_set_style_bg_color(btn, lv_palette_main(LV_PALETTE_BLUE),
+                                  LV_PART_MAIN);
+
+        lv_label_set_text(lbl, "TAP ME");
+        lv_obj_center(lbl);
+
+        lv_obj_add_event_cb(btn, lvgl_test_btn_cb, LV_EVENT_CLICKED, NULL);
+    }
 
     BSP_LOG("LVGL smoke test drawn");
 }

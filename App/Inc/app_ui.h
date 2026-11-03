@@ -29,6 +29,7 @@ extern "C" {
 
 /* Includes ------------------------------------------------------------------*/
 #include <stdint.h>
+#include "lvgl.h"           /* lv_obj_t：App_UI_GetScreen 的返回类型 */
 
 /* Exported constants --------------------------------------------------------*/
 
@@ -80,6 +81,28 @@ typedef struct
 /** @brief 最近一次采样，由 AppHeartTask 写、App_UI_Update 读 */
 extern App_GyroSample_t g_gyro_sample;
 
+/* Exported types ------------------------------------------------------------*/
+
+/**
+  * @brief 前台应用标识 —— 为「应用化」预留的前台状态
+  * @note  🅿️ B0.7d 时界面是独占全屏的，所以只有 GYRO 一项（恒为前台）。
+  *        将来加 Launcher 后，AppHeartTask 靠它决定"要不要读陀螺仪、要不要喂 UI"：
+  *        回到主屏就停止采样，省下 SPI 事务和 chart 重绘。
+  *
+  * @note  ⚠️ 现在**没有任何代码**切到 LAUNCHER，值恒为 APP_FG_GYRO。
+  *        加 Launcher 时只改"谁写这个变量"，采样和绘制的判断逻辑不用动。
+  */
+typedef enum
+{
+    APP_FG_LAUNCHER = 0,    /**< 主屏（预留，当前不会出现） */
+    APP_FG_GYRO     = 1,    /**< 陀螺仪应用（当前唯一取值） */
+} App_Foreground_t;
+
+/* Exported variables --------------------------------------------------------*/
+
+/** @brief 当前前台应用。加 Launcher 前恒为 APP_FG_GYRO */
+extern App_Foreground_t g_app_foreground;
+
 /* Exported functions prototypes ---------------------------------------------*/
 
 /**
@@ -88,12 +111,34 @@ extern App_GyroSample_t g_gyro_sample;
   *
   * @note   【作用】一次性创建标题、三张轴卡片（bar + 数值 label）、三轴曲线，
   *         并把控件指针存进静态数组，供 App_UI_Update 后续改值。
-  * @note   【LVGL 调用场景】app_main.c 里 App_LVGL_Init() 之后、调度器启动之前，
-  *         调**一次**。所有控件挂在 lv_scr_act()（当前活动屏）下。
+  *
+  * @note   【在 LVGL 中的调用场景】app_main.c 里 App_LVGL_Init() 之后、
+  *         调度器启动之前，调**一次**。所有控件挂在 `App_UI_GetScreen()`
+  *         返回的那块屏上 —— 现在它就是 lv_scr_act()，将来是独立的
+  *         scr_gyro，调用点无需改动。
   *         返回时屏上仍是黑的 —— 出图要等 AppHeartTask 第一次 lv_timer_handler()。
   *         ⚠️ 不能放进任务里反复调：会重复建对象并泄漏 SDRAM 池。
   */
 uint8_t App_UI_Create(void);
+
+/**
+  * @brief  取陀螺仪应用的屏幕对象
+  * @retval 屏幕对象；界面未创建时为 NULL
+  *
+  * @note   【作用】🅿️ 应用化预留的**唯一接缝**：把"这个应用画在哪块屏上"
+  *         从实现细节提升成显式接口。
+  *
+  * @note   【现状 vs 将来】
+  *         · 现在：返回 lv_scr_act()，所有控件直接挂在默认屏上；
+  *         · 将来：新建一个独立 screen 并挂在它下面，Launcher 用
+  *           `lv_scr_load_anim(App_UI_GetScreen(), LV_SCR_LOAD_ANIM_MOVE_LEFT, ...)` 切入，
+  *           `lv_scr_load_anim(App_Launcher_GetScreen(), ...)` 退出。
+  *         两种实现都保持"调用点只写 App_UI_GetScreen()"不变。
+  *
+  * @note   ⚠️ 返回的是 LVGL 内部对象，**不要对返回值调 lv_obj_del**
+  *            （除非走"销毁重建"路线，那需要同时把 App_UI_Create 改成可重入）。
+  */
+lv_obj_t *App_UI_GetScreen(void);
 
 /**
   * @brief  把最近一次陀螺仪采样推给界面（内部按 APP_UI_SAMPLE_MS 节流）

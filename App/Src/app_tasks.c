@@ -284,15 +284,20 @@ void StartAppHeartTask(void const *argument)
 
         /* LVGL 节拍：每拍都调（10ms），内部自己判断该不该真刷新。
          * 返回值是"建议距离下次调用的毫秒数"，本设计不依赖它，
-         * 因为 vTaskDelayUntil 已经提供了严格节拍。 */
+         * 因为上面已经用手写的绝对节拍保证了严格周期。 */
         (void)App_LVGL_Process();
 
         /* 冒烟测试的 flush 统计行。界面里没有这个 label 时函数内部会直接返回，
          * 保留调用是为了随时能把冒烟测试切回来观察刷新耗时。 */
         App_LVGL_UpdateStat(now_ms);
 
-        /* ---- 陀螺仪采样：每 30ms 一次，读到 → 推给界面 ---- */
-        if ((now_ms % APP_UI_SAMPLE_MS) < HEART_TICK_MS)
+        /* ---- 陀螺仪采样：每 30ms 一次，读到 → 推给界面 ----
+         * 🅿️ 应用化预留：加上 g_app_foreground 判断。
+         *    现在它恒为 APP_FG_GYRO，所以这段行为和 B0.7d 完全一致；
+         *    将来加了 Launcher，回到主屏时下面整块采样自然停掉 ——
+         *    不用再去改这里，由切屏逻辑改 g_app_foreground 即可。 */
+        if ((g_app_foreground == APP_FG_GYRO) &&
+            ((now_ms % APP_UI_SAMPLE_MS) < HEART_TICK_MS))
         {
             BSP_Gyro_Data_t g;
 
@@ -329,8 +334,10 @@ void StartAppHeartTask(void const *argument)
                               (green_state != 0U) ? BSP_LED_ON : BSP_LED_OFF);
         }
 
-        /* 陀螺仪串口日志 1s 一行。带 + 号便于转板子时看方向是否符合右手系。 */
-        if ((beat % GYRO_LOG_TICKS) == 0U)
+        /* 陀螺仪串口日志 1s 一行。带 + 号便于转板子时看方向是否符合右手系。
+         * 🅿️ 同样受前台状态约束：不在陀螺仪应用里就别刷这行日志，
+         *    否则将来加了别的应用，串口会被无关数据淹掉。 */
+        if ((g_app_foreground == APP_FG_GYRO) && ((beat % GYRO_LOG_TICKS) == 0U))
         {
             APP_Printf("[GYRO] %+8.2f %+8.2f %+8.2f dps\r\n",
                        (double)g_gyro_sample.x * BSP_GYRO_SENSITIVITY,

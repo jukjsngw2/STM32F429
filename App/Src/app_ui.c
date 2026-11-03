@@ -91,6 +91,22 @@
 
 App_GyroSample_t g_gyro_sample = { 0, 0, 0, 0U };
 
+/**
+  * @brief 当前前台应用
+  * @note  🅿️ 应用化预留。现在恒为 APP_FG_GYRO，且**没有代码**改它。
+  *        加 Launcher 后由屏幕切换逻辑写入，AppHeartTask 据此决定是否采样。
+  */
+App_Foreground_t g_app_foreground = APP_FG_GYRO;
+
+/**
+  * @brief 本应用的根屏幕
+  * @note  🅿️ 应用化预留的接缝点。
+  *        现在为 NULL，表示"就用默认屏"（lv_scr_act()）；
+  *        将来加 Launcher 时，在 App_UI_Create 里改成
+  *        `s_screen = lv_obj_create(NULL);`（独立屏），其余代码一行不用动。
+  */
+static lv_obj_t *s_screen = NULL;
+
 /** @brief 三根数值条 + 三个数值标签，下标即轴索引 */
 static lv_obj_t *s_bar[UI_AXIS_NUM];
 static lv_obj_t *s_val[UI_AXIS_NUM];
@@ -104,6 +120,29 @@ static uint32_t s_last_ms = 0U;
 
 /** @brief 建好标志。0 时 App_UI_Update 直接返回，避免空指针 */
 static uint8_t s_ui_ready = 0U;
+
+/* Exported functions --------------------------------------------------------*/
+
+/**
+  * @brief  取本应用的根屏幕
+  * @retval 屏幕对象；LVGL 尚未初始化时返回 NULL
+  *
+  * @note   【作用】🅿️ 应用化的接缝：外部（Launcher / 屏幕切换逻辑）
+  *         只通过这一个函数拿"陀螺仪应用在哪块屏上"，不必知道它是默认屏还是独立屏。
+  *
+  * @note   【为什么要包一层，而不是让外部直接调 lv_scr_act()】
+  *         加 Launcher 后 App_UI_Create 会改用独立 screen，届时所有直接写
+  *         lv_scr_act() 的地方都得逐个改；走这个函数则只改 s_screen 一处。
+  *         这类"把即将变化的实现细节收进单一出口"的做法，成本几行代码，
+  *         收益是将来不用满仓库搜 lv_scr_act。
+  *
+  * @note   ⚠️ s_screen 为 NULL 时返回 lv_scr_act()，这是**过渡行为**，
+  *            保证当前单屏版本行为完全不变。
+  */
+lv_obj_t *App_UI_GetScreen(void)
+{
+    return (s_screen != NULL) ? s_screen : lv_scr_act();
+}
 
 /* Private functions ---------------------------------------------------------*/
 
@@ -128,7 +167,7 @@ static uint8_t s_ui_ready = 0U;
   */
 static void ui_make_card(uint8_t idx, const char *name, uint32_t col)
 {
-    lv_obj_t *card = lv_obj_create(lv_scr_act());
+    lv_obj_t *card = lv_obj_create(App_UI_GetScreen());
     lv_obj_t *tag;
     lv_coord_t y = (lv_coord_t)(UI_CARD_Y0 + (lv_coord_t)idx * UI_CARD_STEP);
 
@@ -239,6 +278,7 @@ uint8_t App_UI_Create(void)
 {
     lv_obj_t *title;
     lv_obj_t *chart;
+    lv_obj_t *root;         /* 🅿️ 本应用的根屏幕，由 App_UI_GetScreen 决定 */
     uint8_t  i;
 
     if (s_ui_ready != 0U)
@@ -251,16 +291,25 @@ uint8_t App_UI_Create(void)
         return 1U;      /* LVGL 没初始化就调了，调用点顺序有误 */
     }
 
+    root = App_UI_GetScreen();
+
+    /* 📌 应用化改造点（将来只改这一行）：把下面这行换成
+     *    s_screen = lv_obj_create(NULL);
+     *    root     = s_screen;
+     *    就得到一块独立的 scr_gyro，Launcher 用 lv_scr_load_anim 切入切出。
+     *    本函数其余代码、以及 App_UI_Update 全都不用动，
+     *    因为它们只引用 root / s_bar / s_val / s_chart，从不直接碰 lv_scr_act()。 */
+
     /* ---- 屏幕底色 ---- */
-    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(UI_COL_BG), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(lv_scr_act(), LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(root, lv_color_hex(UI_COL_BG), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(root, LV_OPA_COVER, LV_PART_MAIN);
 
     /* 关掉屏幕滚动：屏只有 240 宽，默认滚动会把手势从条形条上抢走，
      * 表现为在 card 上拖动时整个界面跟着晃。 */
-    lv_obj_clear_flag(lv_scr_act(), LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(root, LV_OBJ_FLAG_SCROLLABLE);
 
     /* ---- 标题行：量程 + 采样周期，一眼确认配置生效 ---- */
-    title = lv_label_create(lv_scr_act());
+    title = lv_label_create(root);
     lv_obj_set_style_text_font(title, &lv_font_montserrat_12, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(UI_COL_DIM), LV_PART_MAIN);
     lv_label_set_text_fmt(title, "GYRO   +/-%d dps   %dms",
@@ -273,7 +322,7 @@ uint8_t App_UI_Create(void)
     ui_make_card(UI_AXIS_Z, "Z", UI_COL_Z);
 
     /* ---- 曲线区 ---- */
-    chart = lv_chart_create(lv_scr_act());
+    chart = lv_chart_create(root);
     lv_obj_set_pos(chart, 0, UI_CHART_Y);
     lv_obj_set_size(chart, UI_W, UI_CHART_H);
     lv_chart_set_type(chart, LV_CHART_TYPE_LINE);

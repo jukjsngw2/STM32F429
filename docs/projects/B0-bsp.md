@@ -1359,26 +1359,88 @@ Cortex-M 进异常时把 R0-R3/R12/LR/PC/xPSR 压到**异常前正在用的那�
 #define APP_FAULT_INJECT    0   /* 改成 1 烧一次 */
 ```
 
-改 1 之后上电会打印 `[APP] FAULT : injecting hard fault now...`，随后输出类似：
+触发方式用的是 `__builtin_trap()`（编译器生成 `udf` 指令），**不是**往野地址写——原因见下面"坑 4"。
+
+#### 🔴 坑 4：注入手段选错，两次都不报错
+
+这个坑值得单独记，因为它反过来解释了"为什么有的野指针 bug 一声不响"。
+
+**现象**：第一次用 `*(volatile uint32_t *)0x00000004 = 0xDEADBEEF`，第二次改用 `0x20040000`（自认为超出 192KB SRAM，必崩）。两次都是：串口打印了 `injecting hard fault now...`，紧接着打印了 `not reached (injection failed)`，程序照常跑完整个初始化，界面正常，心跳正常。**一个字都没进故障处理器。**
+
+**原因**：Cortex-M 的总线互联对**同一地址区内的空洞**采用"默认从设备（default slave）"行为——读回 0、写丢弃，**不产生任何 fault**。
+
+| 地址 | 落在哪个区 | 实际行为 |
+|---|---|---|
+| `0x00000004` | Code 区（别名窗口，只读） | 行为随 Boot 引脚映射变化，不可靠 |
+| `0x20040000` | SRAM 区（`0x20000000+`）内，但超出 192KB 实体 | **静默丢弃，不报错** |
+
+`0x20040000` 这一条是最反直觉的：地址"看着离谱"，但它仍在 SRAM 区内，所以总线互联按"这块没接器件"处理，而不是按"非法访问"处理。
+
+**验证方法**：反汇编确认 `str r2, [r3]` 指令确实存在（不是被优化掉了），再用一行裸串口标记区分"没执行到"和"执行了没崩"：
+
+```c
+printf("[APP] FAULT : injecting hard fault now...\r\n");
+{ const char m[] = "POINT-A\r\n"; (void)BSP_UART1_Send((const uint8_t *)m, sizeof(m) - 1U); }
+APP_FAULT_TRIGGER();
+printf("[APP] FAULT : !! not reached (injection failed)\r\n");
+```
+
+**处理**：改用 `__builtin_trap()`。它生成的 `udf` 是**指令解码阶段**的故障，与内存映射完全无关，这是唯一不依赖芯片拓扑的触发方式。
+
+```c
+#define APP_FAULT_TRIGGER()      __builtin_trap()
+```
+
+反汇编验证：
+
+```asm
+0801033c:  bl    puts
+08010340:  deff  udf   #255        ← 注入点
+```
+
+#### 实测记录（2026-11-03，G1 判据 5 通过）
 
 ```
+[APP] FAULT : injecting hard fault now...
 *** HARDFAULT ***
-
 stack: MSP
-PC   : 0x0800XXXX
-LR   : 0x0800XXXX
-R0   : 0x2000XXXX
-...
-CFSR : 0x00008200
+PC   : 0x08010340
+LR   : 0x0801BCBF
+R0   : 0x0000000A
+R1   : 0x00000040
+R2   : 0x00000000
+R3   : 0x22400000
+R12  : 0x0000000A
+LR(raw): 0xFFFFFFF9
+CFSR : 0x00010000
 HFSR : 0x40000000
-BFSR : PRECISERR BFARVALID
-BFAR : 0x00000004
+UFSR : UNDEFINSTR
 --- halted, reset to reboot ---
 ```
 
-`BFAR : 0x00000004` 正好是注入时写的那个非法地址，**这就是完整的证据链**：注入点 → 故障类型 → 出错地址，三者对得上。
+逐项判读：
 
-⚠️ 打开后永远到不了主循环，必须复位才能继续。
+| 字段 | 值 | 含义 |
+|---|---|---|
+| `PC` | `0x08010340` | **精确等于 `udf #255` 的地址**，指到出错指令本体 |
+| `CFSR` | `0x00010000` | UFSR bit0 = `UNDEFINSTR`，与预期故障类型一致 |
+| `UFSR` | `UNDEFINSTR` | 位域解析分支正确（没打印成 MMFSR/BFSR） |
+| `HFSR` | `0x40000000` | **`FORCED` 位**：UNDEFINSTR 未使能，被强制升级成 HardFault |
+| `LR(raw)` | `0xFFFFFFF9` | `bit2=0` → MSP；`bit3=1`（M4 非安全态固定）；`bit4=1`（Handler 模式） |
+| `stack` | `MSP` | 栈选择分支走对（`(lr & 0x04) == 0`） |
+| `LR` | `0x0801BCBF` | 落在 `main()` 附近 —— **不是 `PC+2+1`**，见下 |
+
+两个容易误判的点：
+
+**① `HFSR = 0x40000000` 不是"又出了个问题"。** 它是 `FORCED` 位，说明 CFSR 里那个故障**本该走独立异常但没使能**（F429 复位后 `SHCSR.USGFAULTENA` 默认关闭），于是被提级。所以看到 `FORCED` + CFSR 有内容，恰恰是正常形态；反过来 `FORCED=1` 而 CFSR 全 0 才说明栈帧取错了。
+
+**② `LR` 不等于 `PC+3` 是正常的。** `udf` 前面是 `bl puts`，进 `puts` 时 LR 被改成了返回地址；`udf` 在中断/异常发生时不更新 LR，所以现场里的 LR 是**上一层调用者（`App_Init` 的调用方）的返回地址**，不是 `udf` 的下一条。反汇编里紧跟 `udf` 的 `mov r0, r3` 是编译器排布的其他分支，不是返回点。
+
+这也正好说明了 PC 和 LR 各自的价值：**PC 定位"死在哪"，LR 定位"谁叫来的"**，两个都要才够。
+
+**噪声提示**：`R0/R1/R2/R12` 在这个例子里都是残值（`#10`、`#64`、0），没有诊断意义。故障现场真正有信息量的只有 **PC / CFSR / HFSR / BFAR（或 MMFAR）**，R0–R3 只在极少数场景（刚好是长度或指针参数）有用。
+
+⚠️ 打开注入后永远到不了主循环，必须复位才能继续。验证完改回 `0`。
 
 ---
 
@@ -1463,7 +1525,7 @@ log_info("stack remain: %u words", remain);   // 应 > 栈大小的 20%
 | 2 | 三张测试图全对（纯色/竖条/棋盘/坐标点） | 肉眼比对 | ☑ |
 | 3 | `fps_probe` 三组数据落表 | 填满第 6.3 节的表 | ☑ |
 | 4 | LVGL 一个页面 ≥30fps | 界面滑动流畅、`fps_probe` 读数 | ☑ |
-| 5 | HardFault 注入能被捕获并打印现场 | `APP_FAULT_INJECT=1` 烧一次，看串口 BFAR 是否等于注入地址 | ☐ |
+| 5 | HardFault 注入能被捕获并打印现场 | `APP_FAULT_INJECT=1` 烧一次，看 `PC` 是否等于 `udf` 地址、`CFSR` 是否为 `0x00010000` | ☑ |
 | 6 | `grep -r "HAL_" App/` 返回空 | 命令行检查（已查：仅注释中出现，无实际调用） | ☑ |
 | 7 | **陀螺仪静置三轴均值归零（95%CI 跨 0）** | 静置 ≥30 点，统计均值+标准差 | ☑ |
 | 8 | **界面标题显示 `CAL`** | 肉眼，不接串口也能判断标定生效 | ☑ |
@@ -1472,6 +1534,8 @@ log_info("stack remain: %u words", remain);   // 应 > 栈大小的 20%
 **10 分钟复现**：上电 → 看自检打印 → 看测试图 → 看 fps 数字 → 看陀螺仪静止归零 → 触发一次 HardFault。
 
 > **判据 7 的注意点**：不能用瞬时值或少数几个点判断，必须做统计。理由见 §7.11 难点 4。
+>
+> **判据 5 的注意点**：判据是 `PC` 指到 `udf` 地址 + `CFSR = 0x00010000`，**不是**看 `BFAR`——因为用 `udf` 触发时不产生总线错，`BFAR` 无效（`BFARVALID` 为 0）。早期文档写的"BFAR 等于注入地址"已作废，原因见 §8.3 坑 4。
 
 ---
 

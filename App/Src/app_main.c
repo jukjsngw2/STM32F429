@@ -136,14 +136,25 @@ static const AppBspInitItem_t s_bsp_init_table[] =
   *        ⚠️ 注入点选在 BSP 初始化之后、LVGL 之前：此时串口已就绪
   *           （能打印），但还没建 UI（不会因为界面没刷而误判成"卡在界面"）。
   */
-#define APP_FAULT_INJECT    0
+#define APP_FAULT_INJECT    0   /* 判据 5 已验证通过，现场见 B0-bsp.md §8.3 */
 
-/** @brief HardFault 注入：写一个非法地址。用 volatile 防止编译器优化掉 */
-#define APP_FAULT_TRIGGER()                                                    \
-    do {                                                                       \
-        volatile uint32_t *bad = (volatile uint32_t *)0x00000004UL;            \
-        *bad = 0xDEADBEEFUL;                                                   \
-    } while (0)
+/**
+  * @brief HardFault 注入：执行一条 UDF（未定义指令）
+  * @note  🔴 为什么不用"往野地址写" —— 实测踩了两次，都不报错：
+  *        ① 0x00000004：Code 区别名窗口，只读，写它确实会总线错…
+  *           但 Boot 引脚映射不同时行为不一致，不可靠；
+  *        ② 0x20040000：超出 F429ZI 的 192KB SRAM，本以为必崩，
+  *           实际**静默丢弃、程序照常往下跑**。
+  *
+  *        根因在 Cortex-M 的总线互联：**同一个地址区内的空洞**由
+  *        "默认从设备"兜住 —— 读回 0、写忽略，不产生任何 fault。
+  *        所以"挑一个看着离谱的地址"这条路本身就是不可靠的。
+  *
+  *        🔴 改用 __builtin_trap()：编译器生成一条 `udf` 指令，
+  *        CPU 取指解码时**必然**产生 UNDEFINSTR（UFSR bit0），
+  *        与内存映射完全无关。这是唯一不依赖芯片拓扑的触发方式。
+  */
+#define APP_FAULT_TRIGGER()      __builtin_trap()
 
 /**
   * @brief 故障闪灯的半周期空转次数。168MHz 下约 100~200ms

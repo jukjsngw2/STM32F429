@@ -1,6 +1,7 @@
 # STM32F429 Discovery · 四大进阶项目路线图
 
-> **当前状态**：CubeMX 工程已生成并编译通过，**本目录即仓库根**，CPU 定在 **168MHz**，工具链 **VS Code + CMake**。
+> **当前状态**：**B0 基建已完成**（B0.7e，commit `ffa1d69`）。CPU 定在 **168MHz**，工具链 **VS Code + CMake + Ninja**。
+> 陀螺仪界面已上板运行：三轴 bar + 300 点 chart，零偏开机自动标定，静置三轴均值归零。
 
 ---
 
@@ -94,7 +95,36 @@ B0 基建 ──→ P1 姿态仪 ──→ P2 游戏机 ──→ P3 USB 复合 
 
 ---
 
-## 5. 硬规矩（三条）
+## 5. 版本基线
+
+| 项 | 值 | 备注 |
+|---|---|---|
+| 最新里程碑 | **B0.7e**（commit `ffa1d69`） | 零偏标定 + raw 直通修复 |
+| CPU | 168 MHz | PLLM=4 / PLLN=168 / PLLP=2 / **PLLQ=7** → USB 48.000 MHz |
+| LVGL | v8.3.11 | 池 512 KB @ `0xD0200000`（SDRAM），draw_buf 2×240×40 |
+| LTDC 像素时钟 | 6.00 MHz | 271 Hz 刷新，远超 ILI9341 规格，暂不动 |
+| L3GD20 | FS=250 dps，**ODR=190 Hz**，BW=12.5 Hz | `CTRL_REG4=0x00` / `CTRL_REG1=0x4F` |
+| **FLASH** | **376,884 B (17.97%)** | 零警告 |
+| **RAM** | **85,376 B (43.42%)** | 含两块 draw_buf（各 19,200 B） |
+| 栈余量 | key **548 B** / heart **1512 B** / touch **504 B** | heart 含 LVGL，1512 B 是 chart 绘制后的实测 |
+| flush 耗时 | **80 µs**（DMA2D M2M，240×40） | CPU memcpy 需 100+ µs |
+
+**陀螺仪标定实测**（2026-11-03，本板）：
+
+| 项 | 值 |
+|---|---|
+| 标定耗时 | 1.2 s（200 点 × 6 ms） |
+| 典型零偏 | `+0.026 -0.805 -0.228 dps`（3 / -92 / -26 LSB） |
+| 标定可重复性 | `re-probe` 与 `bias` 差 < 0.02 dps（< 1 LSB） |
+| 静置残余均值 | X `+0.003` / Y `+0.023` / Z `+0.035` dps，95%CI 全跨 0 |
+| 静置噪声标准差 | X 0.160 / Y 0.178 / Z 0.256 dps（**物理底噪，扣不掉**） |
+
+> 🔴 **零偏消除的是"均值"，消不掉"抖动"。** 判据不能写"静止输出 < 0.2 dps"（物理上做不到），
+> 正确判据是"静置 30 秒角度变化 < 1°"。详见 [docs/projects/B0-bsp.md](docs/projects/B0-bsp.md) §7.11。
+
+---
+
+## 6. 硬规矩（三条）
 
 | # | 规矩 | 违反后果 |
 |---|---|---|
@@ -106,7 +136,7 @@ B0 基建 ──→ P1 姿态仪 ──→ P2 游戏机 ──→ P3 USB 复合 
 
 ---
 
-## 6. 目录索引
+## 7. 目录索引
 
 | 文件 | 内容 |
 |---|---|
@@ -127,8 +157,15 @@ B0 基建 ──→ P1 姿态仪 ──→ P2 游戏机 ──→ P3 USB 复合 
 
 ---
 
-## 7. 下一步
+## 8. 下一步
 
-1. 读 [docs/01-myboard.md](docs/01-myboard.md) —— 了解你现在的工程状态和一个**待处理的 LTDC 时钟问题**
-2. 想清楚 P1 要"画面动起来"需要什么 → [docs/projects/B0-bsp.md](docs/projects/B0-bsp.md)
-3. 在仓库根建 `App/`，开始写第一行业务代码 → [docs/03-repo-layout.md](docs/03-repo-layout.md) 第 4 节
+**B0 已完成**，当前在 B0 → P1 的过渡期。三条可选路线：
+
+| 路线 | 内容 | 说明 |
+|---|---|---|
+| **① 进 P1**（推荐） | TIM6 200Hz 硬采样 + 角度积分 + 零速检测 | 第一个能看出漂移的阶段，滤波器参数第一次有客观判据 |
+| ② 应用化 Launcher | 主屏图标 + 多屏切换 | 三个接缝已预留（`App_UI_GetScreen` / `g_app_foreground` / 独立 screen 改造点） |
+| ③ 清尾 | 删 `App_LVGL_SmokeTest()`、补 HardFault 注入测试 | G1 判据 5、6 尚未验证 |
+
+P1 的细节 → [docs/projects/P1-imu-attitude.md](docs/projects/P1-imu-attitude.md)
+零偏标定怎么做的、踩过哪些坑 → [docs/projects/B0-bsp.md](docs/projects/B0-bsp.md) §7.11

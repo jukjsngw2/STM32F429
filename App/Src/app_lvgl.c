@@ -78,10 +78,20 @@ static uint32_t s_stat_last_ms = 0U;
 /* Private functions ---------------------------------------------------------*/
 
 /**
-  * @brief  显示刷新回调 —— LVGL 把渲染好的局部区域交给硬件
-  * @param  disp_drv 显示驱动
+  * @brief  显示刷新回调 —— 把 LVGL 渲染好的一块像素搬到屏幕
+  * @param  disp_drv 显示驱动（注册时传进来的那份）
   * @param  area     要刷新的屏幕坐标区域（x2/y2 是**闭区间**，不是开区间）
   * @param  color_p  像素数据首地址，行优先紧密排列，行数 = area 高度
+  *
+  * @note   【作用】LVGL 内部唯一的"出口"。LVGL 自己不知道屏幕长什么样，
+  *         它只负责把控件画进一块 240×40 的 draw_buf，然后调这个回调说
+  *         "这块区域画好了，请你送到屏上"。
+  *
+  * @note   【在 LVGL 中的调用场景】
+  *         lv_timer_handler() → _lv_disp_refr_timer() → 渲染脏区 → 本函数。
+  *         也就是说它只在 **AppHeartTask** 里跑，且只在"有脏区"时才被调，
+  *         界面完全静止时一次都不会进（所以性能问题要先让它动起来才看得到）。
+  *         调用频率由 LV_DISP_DEF_REFR_PERIOD = 16ms 决定，最快约 60Hz。
   *
   * @note   🔴 三个绝对不能错的点：
   *
@@ -126,11 +136,21 @@ static void lvgl_flush_cb(lv_disp_drv_t *disp_drv, const lv_area_t *area,
 }
 
 /**
-  * @brief  触摸输入回调 —— LVGL 每个 LV_INDEV_DEF_READ_PERIOD 调一次
-  * @param  drv   输入设备驱动
+  * @brief  触摸输入回调 —— 告诉 LVGL 现在手指在哪、有没有按下
+  * @param  drv   输入设备驱动（注册时传进来的那份）
   * @param  data  输出：坐标与按下状态
   *
-  * @note  🔴 两个约定不能违反：
+  * @note   【作用】LVGL 的"输入入口"。LVGL 靠它拿到原始触点，再自己做
+  *         命中测试（找手指落在哪个控件上）、手势判定（点/滑动/长按），
+  *         最后派发 LV_EVENT_PRESSED / CLICKED / VALUE_CHANGED 等事件。
+  *
+  * @note   【在 LVGL 中的调用场景】
+  *         lv_timer_handler() → lv_indev_read_timer_cb() → 本函数，
+  *         **每 LV_INDEV_DEF_READ_PERIOD = 30ms 一次**，同样跑在
+  *         AppHeartTask 上下文里。注意它跟 flush_cb 是两个独立的定时器，
+  *         即使界面静止、不刷新，这个回调照样每 30ms 被调一次。
+  *
+  * @note   🔴 两个约定不能违反：
   *   ① **松手时坐标必须保留最后的值**，只有 state 变 REL。清零坐标会让
   *      LVGL 把"抬起"判定到 (0,0)，按钮的 CLICKED 事件就永远不触发。
   *   ② 本函数在 `lv_timer_handler()` 里被调用，也就是 **AppHeartTask 上下文**，
@@ -150,7 +170,23 @@ static void lvgl_indev_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
 /* Exported functions --------------------------------------------------------*/
 
 /**
-  * @brief  初始化 LVGL 并注册显示驱动
+  * @brief  初始化 LVGL 并注册显示驱动 + 触摸输入设备
+  * @retval APP_OK / APP_ERR_BSP（LCD 未就绪）/ APP_ERR_INIT（注册失败）
+  *
+  * @note   【作用】把 LVGL 从"一堆源码"变成"能往这块屏上画东西的运行时"。
+  *         做三件事：lv_init() 建内存池与对象链表；注册显示驱动
+  *         （分辨率 / draw_buf / flush_cb）；注册输入设备（read_cb）。
+  *
+  * @note   【在 LVGL 中的定位】这是移植层（porting layer）的入口，
+  *         对应官方文档的 "Initialization" 章节。它**只执行一次**，
+  *         在 CubeMX 的初始化流程里、调度器启动之前完成。
+  *         此时 tick 还没跑起来，所以 lv_init() 不读 LV_TICK_CUSTOM 的时钟，
+  *         真正依赖 tick 的是后面的 lv_timer_handler()。
+  *
+  * @note   🔴 顺序不可颠倒：显示驱动必须先注册，lv_scr_act() 才有屏幕，
+  *         输入设备才能绑到默认屏上；反过来注册会拿到一个空屏指针。
+  *
+  * @note   幂等：重复调用直接返回 APP_OK（LVGL 对重复 lv_init 的行为未定义）。
   */
 App_Status_t App_LVGL_Init(void)
 {
@@ -221,8 +257,27 @@ App_Status_t App_LVGL_Init(void)
 }
 
 /**
-  * @brief  LVGL 节拍处理
-  * @retval 建议距离下次调用的毫秒数（本工程不依赖，osDelay 已给固定节拍）
+  * @brief  LVGL 节拍处理（本工程对 lv_timer_handler 的唯一封装）
+  * @retval 建议距离下次调用的毫秒数（本工程不依赖，节拍由任务固定）
+  *
+  * @note   【作用】驱动 LVGL 的全部内部定时器。一句话：**不调它，LVGL 就是死的**
+  *         —— 界面不刷新、触摸无响应、动画不走、chart 不动。
+  *         它内部轮询三件事：显示刷新定时器（16ms，→ flush_cb）、
+  *         输入读取定时器（30ms，→ read_cb）、用户用 lv_timer_create 建的各种定时器。
+  *
+  * @note   【在 LVGL 中的调用场景】标准用法是"在 while(1) 里不停地调"，
+  *         裸机工程就是主循环里那句 lv_timer_handler()。
+  *         本工程移植到 FreeRTOS 后，把它放进 AppHeartTask 的循环，
+  *         每 10ms 调一次（APP_UI_TICK_MS）。
+  *         ⚠️ **必须在且只在一个任务里调用**：LVGL v8 没有内部锁，
+  *            两个任务同时进 lv_timer_handler 会直接踩坏对象链表。
+  *
+  * @note   【为什么不直接用 lv_timer_handler】包一层是为了将来加耗时统计、
+  *         看门狗喂狗、或者在 lvgl 未初始化时安全短路（见 s_lvgl_ready 判断）。
+  *
+  * @note   ⚠️ 返回值是 LVGL 建议的"下次最多等多久"，本设计忽略它：
+  *            任务节拍是固定的 10ms，比 LVGL 建议的更频繁，语义上是安全的
+  *            （多调几次只会多做几次时间比较，不会多刷帧）。
   */
 uint32_t App_LVGL_Process(void)
 {
@@ -235,11 +290,25 @@ uint32_t App_LVGL_Process(void)
 }
 
 /**
-  * @brief  触摸测试按钮的回调
-  * @note   B0.7c 的验收手段：能触发 CLICKED 就说明整条链路通了 ——
+  * @brief  触摸测试按钮的 CLICKED 事件回调
+  * @param  e  LVGL 事件对象（由 LVGL 在派发时构造并传入）
+  *
+  * @note   【作用】B0.7c 的验收手段：能触发 CLICKED 就说明整条链路通了 ——
   *         STMPE811 → 触摸任务 → g_touch_point → indev read_cb → LVGL 事件。
-  *         CLICKED 而非 PRESSED：它要求"按下后在同一控件上抬起"，
-  *         如果坐标换算有偏移，PRESSED 可能误触发而 CLICKED 不会。
+  *
+  * @note   【在 LVGL 中的调用场景】这不是"我们主动调"的函数，是
+  *         **LVGL 回调**。真正调用它的位置是：
+  *         lv_timer_handler() → lv_indev_read_timer_cb() 处理按下/抬起
+  *         → lv_event_send(btn, LV_EVENT_CLICKED, NULL) → 本函数。
+  *         所以它跑在 AppHeartTask 里，且只在"按下后在同一控件上抬起"时
+  *         被触发一次。CLICKED 而非 PRESSED：后者按下就走，如果坐标换算
+  *         有偏移也可能误触发，CLICKED 要求按下和抬起落在同一个控件上，
+  *         能顺带验证坐标精度。
+  *
+  * @note   ⚠️ 回调里能做耗时操作，但会直接拖慢 LVGL 的渲染节拍；
+  *            所以这里只改颜色 + 打一行日志，不做 I2C / 文件 / 长循环。
+  * @note   ⚠️ 该按钮随冒烟测试一起在 B0.7d 停用，但回调保留 —— 切回
+  *            App_LVGL_SmokeTest() 时仍能直接工作。
   */
 static void lvgl_test_btn_cb(lv_event_t *e)
 {
@@ -258,11 +327,21 @@ static void lvgl_test_btn_cb(lv_event_t *e)
 
 /**
   * @brief  界面冒烟测试：三个色块 + 版本号 + flush 统计 + 触摸测试按钮
-  * @note   验证四件事，全部肉眼可判：
+  *
+  * @note   【作用】用最少的东西验证移植是否成功，全部肉眼可判：
   *           ① R/G/B 三色顺序 —— 判字节序与 RGB/BGR 是否正确
   *           ② 方块边缘是否整齐 —— 判 OOR（行偏移）是否设对
   *           ③ 文字是否完整清晰 —— 判 flush_cb 的闭区间 +1 是否算对
   *           ④ 底部统计行是否在跳动 —— 判 lv_timer_handler 在持续跑
+  *
+  * @note   【在 LVGL 中的调用场景】**只建对象，不画像素**。
+  *         它在调度器启动前、App_LVGL_Init() 之后调一次。
+  *         函数返回时屏上仍然是黑的 —— 真正出图要等 AppHeartTask 里
+  *         第一次 lv_timer_handler() 触发 _lv_disp_refr_timer()。
+  *         所有控件都挂在 lv_scr_act()（当前活动屏）下，形成对象树。
+  *
+  * @note   ⚠️ B0.7d 起被 App_UI_Create() 顶替，调用点已注释掉。
+  *            两者**不能同时调用**：都往 lv_scr_act() 上挂对象，会叠在一起。
   */
 void App_LVGL_SmokeTest(void)
 {
@@ -337,7 +416,21 @@ void App_LVGL_SmokeTest(void)
 }
 
 /**
-  * @brief  刷新统计行（按 1s 节流）
+  * @brief  刷新"flush 统计"那一行文字（按 1s 节流）
+  * @param  now_ms 当前系统毫秒
+  *
+  * @note   【作用】把 flush_cb 累计的次数与平均耗时打到屏上的一个 label 里。
+  *         选屏幕而非串口，是因为 flush 每秒触发好几次，走串口会把日志冲烂；
+  *         每秒只改这一个 label，脏区很小，代价可忽略。
+  *
+  * @note   【在 LVGL 中的调用场景】由 AppHeartTask 每 10ms 调一次，
+  *         内部按 1000ms 节流后真正调 lv_label_set_text_fmt()。
+  *         lv_label_set_text 内部会 lv_obj_invalidate()，于是下一帧
+  *         refr 定时器就会把这个 label 重绘并走一次 flush_cb。
+  *         ⚠️ 必须与 lv_timer_handler 在同一个任务里调 —— 同样是 LVGL 非线程安全。
+  *
+  * @note   ⚠️ B0.7d 的正式界面里没有这个 label（s_label_stat 为 NULL），
+  *            函数会在第一行直接 return，调用点保留不影响性能。
   */
 void App_LVGL_UpdateStat(uint32_t now_ms)
 {
@@ -362,7 +455,19 @@ void App_LVGL_UpdateStat(uint32_t now_ms)
 }
 
 /**
-  * @brief  取 flush 统计
+  * @brief  取累计 flush 次数与总耗时
+  * @param  cnt  输出：flush 次数（可为 NULL）
+  * @param  us   输出：累计耗时 µs（可为 NULL）
+  *
+  * @note   【作用】把 flush_cb 里统计的私有变量暴露给外部，
+  *         用于量化"界面刷新到底花了多少时间"。
+  *
+  * @note   【在 LVGL 中的调用场景】不参与 LVGL 的绘制流程，
+  *         是给**上层诊断**用的旁路接口（例如将来接到串口上报，
+  *         或在 G2 帧率基准里做对照）。
+  *
+  * @note   ⚠️ 两个变量分别读，不做临界区：读到"次数多一次、耗时少一点"
+  *            的组合只影响平均值的末位，不影响趋势判断。
   */
 void App_LVGL_GetFlushStat(uint32_t *cnt, uint32_t *us)
 {

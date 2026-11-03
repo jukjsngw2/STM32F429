@@ -54,40 +54,60 @@ extern "C" {
 /* Exported functions prototypes ---------------------------------------------*/
 
 /**
-  * @brief  初始化 LVGL 并注册显示驱动
-  * @retval APP_OK 成功；APP_ERR_* 失败
-  * @note   ⚠️ 前提：SDRAM 与 LCD 都已初始化（显示缓冲与 LVGL 堆都在 SDRAM）。
-  *         调用点：app_main.c 的 BSP 初始化表末尾，调度器启动之前。
-  *         lv_init() 本身不依赖 tick，所以此时 LV_TICK_CUSTOM 还不会被读取。
+  * @brief  初始化 LVGL 并注册显示驱动 + 触摸输入设备
+  * @retval APP_OK 成功；APP_ERR_BSP（LCD 未就绪）/ APP_ERR_INIT（注册失败）
+  *
+  * @note   【作用】LVGL 的运行时入口：lv_init() + 注册显示驱动 + 注册输入设备。
+  * @note   【调用场景】app_main.c 的初始化表末尾，调度器启动之前，**只调一次**。
+  *         必须在 SDRAM 与 LCD 都就绪之后 —— 显示缓冲与 LVGL 堆池都在 SDRAM。
+  *         lv_init() 本身不依赖 tick（LV_TICK_CUSTOM 只在 lv_timer_handler
+  *         里被读取），所以此时时钟还没跑起来也没关系。
   */
 App_Status_t App_LVGL_Init(void);
 
 /**
-  * @brief  LVGL 节拍处理，由 UI 任务每 APP_UI_TICK_MS 调用一次
-  * @note   内部就是 lv_timer_handler()，包一层是为了将来加耗时统计/看门狗。
-  *         返回值为下次建议的等待毫秒数（LVGL 的约定），目前调用方忽略。
+  * @brief  LVGL 节拍处理（内部就是 lv_timer_handler）
+  * @retval 建议距离下次调用的毫秒数（本工程忽略，节拍由任务固定给）
+  *
+  * @note   【作用】驱动 LVGL 所有内部定时器：显示刷新、输入读取、用户定时器。
+  *         **不调它，界面就永远停在第 0 帧。**
+  * @note   【调用场景】AppHeartTask 循环里每 APP_UI_TICK_MS(10ms) 调一次。
+  *         🔴 必须在且只在一个任务里调用，LVGL v8 无内部锁。
+  *         包一层是为了统一"未初始化时安全短路"和将来加耗时统计。
   */
 uint32_t App_LVGL_Process(void);
 
 /**
-  * @brief  界面冒烟测试：画三个色块 + 一行版本号
-  * @note   B0.7b 的验收手段。确认 flush 通路通、颜色通道对、坐标不偏。
-  *         验完删掉或改成正式界面。
+  * @brief  界面冒烟测试：三色块 + 版本号 + flush 统计 + TAP ME 按钮
+  *
+  * @note   【作用】用最少的东西验证移植正确性（色序、行偏移、闭区间 +1、节拍）。
+  * @note   【调用场景】调度器启动前调一次；**只建对象不画像素**，
+  *         真正出图要等 AppHeartTask 第一次 lv_timer_handler。
+  * @note   ⚠️ B0.7d 起被 App_UI_Create() 顶替，调用点已注释。
+  *         切回时务必**同时**注释掉 App_UI_Create()，两者都往 lv_scr_act() 挂对象。
   */
 void App_LVGL_SmokeTest(void);
 
 /**
-  * @brief  刷新一帧统计行（冒烟测试用）
-  * @param  ms  当前系统毫秒（由 UI 任务传 BSP_GetTick()）
-  * @note   内部按 1000ms 节流，无需调用方控制频率。
-  *         显示 "flush: 次数/平均µs"，用于确认 lv_timer_handler 持续在跑。
+  * @brief  刷新屏上的"flush 次数 / 平均耗时"统计行
+  * @param  now_ms 当前系统毫秒
+  *
+  * @note   【作用】把 flush_cb 的累计数据写到一个 label 上，肉眼观察刷新开销。
+  *         走屏幕不走串口，因为每秒都要改，串口会被冲烂。
+  * @note   【调用场景】AppHeartTask 每 10ms 调一次，内部 1000ms 节流。
+  *         必须与 lv_timer_handler 同任务（LVGL 非线程安全）。
+  *         B0.7d 正式界面里没有这个 label，函数会直接返回。
   */
 void App_LVGL_UpdateStat(uint32_t now_ms);
 
 /**
-  * @brief  取累计 flush 次数与总耗时（µs），给 G2 的 D 项做量化
+  * @brief  取累计 flush 次数与总耗时（µs）
   * @param  cnt  输出：flush 次数（可为 NULL）
   * @param  us   输出：累计耗时 µs（可为 NULL）
+  *
+  * @note   【作用】把刷新耗时暴露给上层做量化诊断，不参与绘制流程。
+  * @note   【调用场景】任意上下文均可（只读两个 32 位变量），
+  *         典型用途是接串口上报或在帧率基准里做对照。
   */
 void App_LVGL_GetFlushStat(uint32_t *cnt, uint32_t *us);
 

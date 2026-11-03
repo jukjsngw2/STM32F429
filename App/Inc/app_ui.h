@@ -1,0 +1,114 @@
+/**
+  ******************************************************************************
+  * @file    app_ui.h
+  * @brief   B0.7d 陀螺仪界面：三轴数值条 + 三轴曲线。
+  ******************************************************************************
+  *
+  * @attention 本文件属于 App 层，CubeMX 不会碰它。
+  *
+  * 【布局（240×320 竖屏，全部英文标签）】
+  *   y   0..20    标题行 "GYRO  +/-250 dps"
+  *   y  22..70    X 轴卡片：名 + 数值 + 横条
+  *   y  72..120   Y 轴卡片
+  *   y 122..170   Z 轴卡片
+  *   y 172..316   曲线区（240×124，300 点 ≈ 9s @30ms）
+  *
+  * 【数据流】与触摸同构：单生产者单消费者
+  *   AppHeartTask ──写──▶ g_gyro_sample ──读──▶ App_UI_Update（同一任务内）
+  *   写和读都在 AppHeartTask 里，是**顺序执行**，所以严格说连"全局变量"都
+  *   不必，这里保留 extern 是为了将来把采样拆到独立任务时不用改接口。
+  ******************************************************************************
+  */
+
+#ifndef __APP_UI_H
+#define __APP_UI_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Includes ------------------------------------------------------------------*/
+#include <stdint.h>
+
+/* Exported constants --------------------------------------------------------*/
+
+/**
+  * @brief LVGL 每 30ms 读走一个采样点，写入 chart
+  * @note  🔴 不能更小：L3GD20 CTRL_REG1 = 0x0F 的 ODR 只有 95Hz（10.5ms/样本），
+  *        比它更快的节拍会因为反复读到同一帧而让曲线出现"平台期"。
+  *        也不能更大：下拉到 50ms 后曲线会明显卡顿，且 300 点的窗口拉长到 15s，
+  *        快速转动看不清细节。
+  *        30ms 恰好等于 LV_INDEV_DEF_READ_PERIOD，两条节拍同频不打架。
+  */
+#define APP_UI_SAMPLE_MS            30U
+
+/**
+  * @brief 曲线点数
+  * @note  300 × 30ms = 9 秒窗口。
+  *        内存代价：chart 内部按 point_cnt 分配 3 条 series × 300 个 lv_point_t，
+  *        lv_point_t = 2×lv_coord_t = 4B → 3600B，从 LVGL 池（SDRAM 512KB）出。
+  */
+#define APP_UI_CHART_POINTS         300U
+
+/**
+  * @brief 曲线纵轴量程（±dps）
+  * @note  比 250dps 的传感器满量程略留余量，超出的点会被 chart 夹到边界，
+  *        表现为"贴顶的平线"—— 看到就知道打到量程了。
+  */
+#define APP_UI_CHART_RANGE          260
+
+/* Exported types ------------------------------------------------------------*/
+
+/**
+  * @brief 一次陀螺仪采样，供 UI 绘制
+  * @note  🔴 用 int16 存 **原始 LSB**，不存 dps 浮点：
+  *        ① chart 只吃整数，没必要走浮点再转回来；
+  *        ② bar 的 range 直接设成 ±满量程 LSB（250dps / 0.00875 = 28571），
+  *           省掉一次除法；
+  *        ③ 结构体 8 字节，写入是两次 32 位存储，不会有撕裂。
+  */
+typedef struct
+{
+    int16_t x;          /**< 原始角速度，LSB，1 LSB = 0.00875 dps @250dps 量程 */
+    int16_t y;
+    int16_t z;
+    uint8_t valid;      /**< 1 = 本次读成功；0 = SPI 失败，UI 保持上一帧 */
+} App_GyroSample_t;
+
+/* Exported variables --------------------------------------------------------*/
+
+/** @brief 最近一次采样，由 AppHeartTask 写、App_UI_Update 读 */
+extern App_GyroSample_t g_gyro_sample;
+
+/* Exported functions prototypes ---------------------------------------------*/
+
+/**
+  * @brief  建整个陀螺仪界面（只建对象树，不画像素）
+  * @retval 0 = 成功或已建过；1 = LVGL 还没初始化
+  *
+  * @note   【作用】一次性创建标题、三张轴卡片（bar + 数值 label）、三轴曲线，
+  *         并把控件指针存进静态数组，供 App_UI_Update 后续改值。
+  * @note   【LVGL 调用场景】app_main.c 里 App_LVGL_Init() 之后、调度器启动之前，
+  *         调**一次**。所有控件挂在 lv_scr_act()（当前活动屏）下。
+  *         返回时屏上仍是黑的 —— 出图要等 AppHeartTask 第一次 lv_timer_handler()。
+  *         ⚠️ 不能放进任务里反复调：会重复建对象并泄漏 SDRAM 池。
+  */
+uint8_t App_UI_Create(void);
+
+/**
+  * @brief  把最近一次陀螺仪采样推给界面（内部按 APP_UI_SAMPLE_MS 节流）
+  *
+  * @note   【作用】三根 bar → 三行数值 label → 曲线各推一个点。只改值不建对象。
+  * @note   【LVGL 调用场景】AppHeartTask 里紧跟 App_LVGL_Process() 之后，
+  *         每 30ms 一次。lv_bar_set_value / lv_label_set_text /
+  *         lv_chart_set_next_value 内部都会 lv_obj_invalidate()，
+  *         于是下一帧 refr 定时器会重绘这些控件并走 flush_cb。
+  * @note   🔴 必须在 LVGL 所在的那个任务里调用，不能跨任务（LVGL v8 无锁）。
+  */
+void App_UI_Update(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __APP_UI_H */

@@ -63,12 +63,14 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # app_tasks.c       RTOS 任务划分、任务体、按键动作
     # app_touch_cal.c   触摸屏四点交互校准（按 B1 上电进入）
     # app_retarget.c    printf → VCP 重定向
-    # app_lvgl.c        LVGL 初始化 + flush_cb + 界面骨架（B0.7）
+    # app_lvgl.c        LVGL 初始化 + flush_cb + indev read_cb（B0.7）
+    # app_ui.c          陀螺仪界面：三轴数值条 + 三轴曲线（B0.7d）
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_main.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_tasks.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_touch_cal.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_retarget.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_lvgl.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_ui.c
 
     # ---- BSP 板级：绑本板引脚的部分 ----
     # bsp_common.c     错误码字符串化 + 空转延时（无引脚依赖）

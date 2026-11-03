@@ -30,7 +30,8 @@
 #include "bsp_touch.h"
 #include "bsp_gyro.h"
 #include "fps_probe.h"   /* G2 帧率基准，测完把 APP_FPS_PROBE 改回 0 */
-#include "app_lvgl.h"    /* B0.7：LVGL 初始化与界面 */
+#include "app_lvgl.h"    /* B0.7：LVGL 初始化与显示/输入驱动 */
+#include "app_ui.h"      /* B0.7d：陀螺仪界面 */
 
 /* Private types -------------------------------------------------------------*/
 
@@ -334,11 +335,23 @@ App_Status_t App_Init(void)
     }
     printf("[APP] LVGL  : OK\r\n");
 
-    /* B0.7b 冒烟测试：三色块 + 版本号 + flush 统计。
+    /* ---- B0.7b 冒烟测试（已停用，保留一行便于回退）----
+     * 三色块 + 版本号 + flush 统计 + TAP ME 按钮。确认 flush 通路、颜色通道、
+     * 坐标偏移都用它。B0.7d 起正式界面顶替它，出图相关的问题用新界面验证即可。
+     *
+     * ⚠️ 要切回冒烟测试：把下面那行取消注释，同时注释掉 App_UI_Create()。
+     *    两者不能同时建 —— 它们都往 lv_scr_act() 上挂对象，会叠在一起。
      * ⚠️ 这里只是建对象树，真正画到屏上要等第一个 lv_timer_handler()
-     *    （在 UI 任务里）。所以建完不延时也不清屏，交给调度器。
-     * 验完这一阶段可以注释掉。 */
-    App_LVGL_SmokeTest();
+     *    （在 UI 任务里），所以建完不延时也不清屏，交给调度器。 */
+    /* App_LVGL_SmokeTest(); */
+
+    /* ---- B0.7d 正式界面：陀螺仪三轴数值条 + 三轴曲线 ---- */
+    if (App_UI_Create() != 0U)
+    {
+        printf("[APP] UI     : !! create failed (LVGL not ready)\r\n");
+        return APP_ERR_INIT;
+    }
+    printf("[APP] UI     : OK (gyro bars + chart)\r\n");
 
     printf("[APP] ---- init done ----\r\n");
 

@@ -25,6 +25,7 @@
 #include "bsp_touch.h"
 #include "bsp_gyro.h"
 #include "app_lvgl.h"           /* App_LVGL_Process / APP_UI_TICK_MS */
+#include "app_ui.h"             /* App_UI_Update / g_gyro_sample */
 #include "cmsis_os.h"
 
 /* 任务句柄。CubeMX 只保留 defaultTaskHandle，这三个归 App 层 */
@@ -53,6 +54,18 @@ App_TouchPoint_t g_touch_point = { 0U, 0U, 0U };
 
 #define HEARTBEAT_TICKS         (APP_HEARTBEAT_MS / HEART_TICK_MS)  /* 50 → 500ms */
 #define ALIVE_TICKS             (APP_ALIVE_LOG_MS / HEART_TICK_MS)  /* 1000 → 10s */
+
+/**
+  * @brief 陀螺仪采样 + 串口日志的节拍分频
+  * @note  B0.7d 起采样频率由 UI 需求决定：每 30ms 一次（≈33Hz），
+  *        正好卡在下限 95Hz 的 ODR 之下，每次读到的都是新样本。
+  *        🔴 10ms 一拍时不能整除，会用 (beat * TICK) % SAMPLE_MS 判断，
+  *           不能用取模分频（100 拍 = 1s 那套在这里不成立）。
+  *
+  *        ⚠️ ODR 只有 95Hz，**采样不能比 10.5ms 更快**，否则同一帧被读两次，
+  *           曲线会出现周期性平台。UI 端 APP_UI_SAMPLE_MS 也是 30 的约束。
+  */
+#define GYRO_SAMPLE_TICKS       (APP_UI_SAMPLE_MS / HEART_TICK_MS)  /* 3 → 30ms */
 #define GYRO_LOG_TICKS          (1000U / HEART_TICK_MS)             /* 100 → 1s */
 
 /**
@@ -222,6 +235,10 @@ void StartAppHeartTask(void const *argument)
 {
     uint32_t beat        = 0U;
     uint32_t green_state = 0U;
+    uint32_t now_ms      = 0U;
+
+    /* 节拍的时间账本：下一次该醒的时刻（tick），逐次累加而非"从现在起延时" */
+    TickType_t next_wake = xTaskGetTickCount();
 
     (void)argument;
 
@@ -233,22 +250,77 @@ void StartAppHeartTask(void const *argument)
 
     for (;;)
     {
-        /* ⚠️ 相对延时，周期允许漂移。做严格采样节拍（P1 陀螺仪 100Hz）
-         *    时必须换 vTaskDelayUntil，别照抄这里。 */
-        osDelay(HEART_TICK_MS);
+        /* 🔴 B0.7d 起改成"绝对节拍"：本任务现在给 chart 喂数据，chart 的横轴
+         *    默认把每次 set_next_value 当成等间隔采样。用相对延时 osDelay 的话，
+         *    每拍都会叠加 lv_timer_handler 的耗时（几百 µs 到几 ms 不等），
+         *    10ms 的实际周期会漂成 11~13ms，曲线时间轴越跑越偏，
+         *    而且 beat 与真实时间脱钩，下面 (beat * HEART_TICK_MS) 算出的
+         *    "现在几毫秒"就不准了。
+         *
+         * 🔴 这里**不能直接用 vTaskDelayUntil**：本工程的 FreeRTOSConfig.h
+         *    （CubeMX 生成，不手改）里 INCLUDE_vTaskDelayUntil = 0，
+         *    那个函数根本不会编进库里，链接报 undefined reference。
+         *    下面用 osDelay(剩余时间) 补足到 next_wake，效果等价：
+         *      · 正常时 剩余 ≈ 10ms，与 osDelay(10) 一样；
+         *      · 本拍超时了（比如一次长刷新）剩余为 0，立刻进下一拍而不补偿，
+         *        避免"补拍"造成连续空转。 */
+        {
+            TickType_t now_t = xTaskGetTickCount();
+
+            next_wake += pdMS_TO_TICKS(HEART_TICK_MS);
+
+            if ((int32_t)(next_wake - now_t) > 0)
+            {
+                osDelay((uint32_t)((next_wake - now_t) * portTICK_PERIOD_MS));
+            }
+            else
+            {
+                next_wake = now_t;      /* 已经落后，从当前时刻重新起算 */
+            }
+        }
+
         beat++;
+        now_ms = (uint32_t)beat * HEART_TICK_MS;
 
         /* LVGL 节拍：每拍都调（10ms），内部自己判断该不该真刷新。
          * 返回值是"建议距离下次调用的毫秒数"，本设计不依赖它，
-         * 因为 osDelay 已经提供了固定节拍。 */
+         * 因为 vTaskDelayUntil 已经提供了严格节拍。 */
         (void)App_LVGL_Process();
 
-        /* 冒烟测试的统计行，内部按 1s 节流。
-         * ⚠️ 用 xTaskGetTickCount() 而不是 osKernelGetTickCount()：
-         *    CMSIS-RTOS 包装层里后者被 #if 包住（要求 osKernelInitialize
-         *    走 CMSIS 路径），本工程由 CubeMX 直接调 xTaskCreate，
-         *    该符号不存在 → implicit declaration。两者语义完全相同。 */
-        App_LVGL_UpdateStat((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+        /* 冒烟测试的 flush 统计行。界面里没有这个 label 时函数内部会直接返回，
+         * 保留调用是为了随时能把冒烟测试切回来观察刷新耗时。 */
+        App_LVGL_UpdateStat(now_ms);
+
+        /* ---- 陀螺仪采样：每 30ms 一次，读到 → 推给界面 ---- */
+        if ((now_ms % APP_UI_SAMPLE_MS) < HEART_TICK_MS)
+        {
+            BSP_Gyro_Data_t g;
+
+            if (BSP_Gyro_Read(&g) == BSP_OK)
+            {
+                /* 🔴 换算不出浮点：UI 端按原始 LSB 画条和曲线，
+                 *    只在 label 文本上转成 dps。这里存 raw_* 而不是 *_dps，
+                 *    省掉一次 float 乘法 ×3。 */
+                g_gyro_sample.x     = g.raw_x;
+                g_gyro_sample.y     = g.raw_y;
+                g_gyro_sample.z     = g.raw_z;
+                g_gyro_sample.valid = 1U;
+            }
+            else
+            {
+                /* 🔴 失败时刻意**不写** raw：保持上一次的值（曲线看不出断点），
+                 *    只把 valid 清 0，让 App_UI_Update 整帧跳过。
+                 *    如果这里清零，SPI 偶尔一次失败就会在曲线上留一个尖刺，
+                 *    而 300 点的窗口要 9 秒才冲掉它。 */
+                g_gyro_sample.valid = 0U;
+            }
+
+            /* 🔴 必须在同一拍里立刻推：中间若隔着 lv_timer_handler，
+             *    g_gyro_sample 会被下一次采样覆盖，界面拿到的就是跳帧的数据。
+             *    App_UI_Update 内部自己按 APP_UI_SAMPLE_MS 节流，
+             *    这里每 30ms 调一次，正好每次都放行。 */
+            App_UI_Update();
+        }
 
         if ((beat % HEARTBEAT_TICKS) == 0U)                 /* 绿灯 500ms 翻转 */
         {
@@ -257,23 +329,13 @@ void StartAppHeartTask(void const *argument)
                               (green_state != 0U) ? BSP_LED_ON : BSP_LED_OFF);
         }
 
-        /* 陀螺仪 1s 一行。带 + 号便于转板子时看方向是否符合右手系。
-         * 读一次约 12μs，占用可忽略，不值得为它单开任务。
-         *
-         * 🔴 B0.7 起改为 GYRO_LOG_TICKS（100 拍）而不是原来的 10 拍：
-         *    10 拍在 100ms 节拍下是 1s，但在 10ms 节拍下会变成 100ms 一行，
-         *    串口每秒 10 行会挤占 printf 缓冲，还可能让 UI 帧率抖动。
-         *    这是"改节拍必查所有取模常数"的典型例子。 */
+        /* 陀螺仪串口日志 1s 一行。带 + 号便于转板子时看方向是否符合右手系。 */
         if ((beat % GYRO_LOG_TICKS) == 0U)
         {
-            BSP_Gyro_Data_t g;
-
-            if (BSP_Gyro_Read(&g) == BSP_OK)
-            {
-                APP_Printf("[GYRO] %+8.2f %+8.2f %+8.2f dps\r\n",
-                           (double)g.x_dps, (double)g.y_dps,
-                           (double)g.z_dps);
-            }
+            APP_Printf("[GYRO] %+8.2f %+8.2f %+8.2f dps\r\n",
+                       (double)g_gyro_sample.x * BSP_GYRO_SENSITIVITY,
+                       (double)g_gyro_sample.y * BSP_GYRO_SENSITIVITY,
+                       (double)g_gyro_sample.z * BSP_GYRO_SENSITIVITY);
         }
 
         if ((beat % ALIVE_TICKS) == 0U)                     /* 存活日志 10s 一行 */

@@ -104,8 +104,8 @@ B0 基建 ──→ P1 姿态仪 ──→ P2 游戏机 ──→ P3 USB 复合 
 | LVGL | v8.3.11 | 池 512 KB @ `0xD0200000`（SDRAM），draw_buf 2×240×40 |
 | LTDC 像素时钟 | 6.00 MHz | 271 Hz 刷新，远超 ILI9341 规格，暂不动 |
 | L3GD20 | FS=250 dps，**ODR=190 Hz**，BW=12.5 Hz | `CTRL_REG4=0x00` / `CTRL_REG1=0x4F` |
-| **FLASH** | **376,884 B (17.97%)** | 零警告 |
-| **RAM** | **85,376 B (43.42%)** | 含两块 draw_buf（各 19,200 B） |
+| **FLASH** | **378,428 B (18.04%)** | 零警告（含 HardFault 现场捕获模块） |
+| **RAM** | **85,472 B (43.47%)** | 含两块 draw_buf（各 19,200 B） |
 | 栈余量 | key **548 B** / heart **1512 B** / touch **504 B** | heart 含 LVGL，1512 B 是 chart 绘制后的实测 |
 | flush 耗时 | **80 µs**（DMA2D M2M，240×40） | CPU memcpy 需 100+ µs |
 

@@ -126,6 +126,26 @@ static const AppBspInitItem_t s_bsp_init_table[] =
 #define APP_FPS_PROBE       0   /* 已实测完成，结果见 docs/projects/B0-bsp.md §6.3 */
 
 /**
+  * @brief 是否在上电时故意触发一次 HardFault（G1 判据 5）
+  * @note  用途只有一个：验证 BSP_Fault_Handler 能把现场打出来。
+  *        改回 1 烧一次，看串口有没有 `*** HARDFAULT ***` 和 PC/CFSR，
+  *        确认后就改回 0。
+  *
+  *        ⚠️ 打开后**永远到不了主循环** —— 一触发就停在死循环里，
+  *           必须复位或重新烧录才能继续。这是故意的：复位会丢现场。
+  *        ⚠️ 注入点选在 BSP 初始化之后、LVGL 之前：此时串口已就绪
+  *           （能打印），但还没建 UI（不会因为界面没刷而误判成"卡在界面"）。
+  */
+#define APP_FAULT_INJECT    0
+
+/** @brief HardFault 注入：写一个非法地址。用 volatile 防止编译器优化掉 */
+#define APP_FAULT_TRIGGER()                                                    \
+    do {                                                                       \
+        volatile uint32_t *bad = (volatile uint32_t *)0x00000004UL;            \
+        *bad = 0xDEADBEEFUL;                                                   \
+    } while (0)
+
+/**
   * @brief 故障闪灯的半周期空转次数。168MHz 下约 100~200ms
   * @note  ⚠️ 用空转而非 BSP_DelayUs：本函数存在的场景就是"连内核计数器都
   *        可疑"。DWT 要靠 DEMCR.TRCENA + CTRL.CYCCNTENA 才能开，万一开不起来，
@@ -319,6 +339,15 @@ App_Status_t App_Init(void)
 #if APP_FPS_PROBE
     FPS_Probe_RunAll();
     (void)BSP_LCD_Clear(BSP_COLOR_BLACK);
+#endif
+
+    /* ---- HardFault 注入测试（G1 判据 5，默认关闭）----
+     * 位置选在触摸校准之后、零偏标定之前：串口已就绪（能打印现场），
+     * 但标定还没跑（不会多等 1.2 秒才发现崩了）。 */
+#if APP_FAULT_INJECT
+    printf("[APP] FAULT : injecting hard fault now...\r\n");
+    APP_FAULT_TRIGGER();
+    printf("[APP] FAULT : !! not reached (injection failed)\r\n");
 #endif
 
     /* ---- 陀螺仪零偏标定（B0.7e）----

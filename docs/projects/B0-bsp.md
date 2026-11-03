@@ -1283,18 +1283,102 @@ log_info("SDRAM %lu MB, MemTest %s", 8, "PASS");
 log_error("SPI5 timeout @ %s", __func__);
 ```
 
-### 8.3 HardFault 现场保存（强烈推荐）
+### 8.3 HardFault 现场保存
 
-HardFault 发生时，把下面内容存到一个**不会被覆盖的内存区**（建议放 SDRAM 开头 + 加 magic number）：
+**✅ 已实现**（`BSP/u429_disco_01/{Inc,Src}/bsp_fault.{h,c}` + `Core/Src/stm32f4xx_it.c` 的 USER CODE 段）。
 
-| 字段 | 来源 |
-|---|---|
-| R0–R3, R12, LR, PC, xPSR | 异常栈帧 |
-| CFSR | `SCB->CFSR` |
-| HFSR | `SCB->HFSR` |
-| BFAR | `SCB->BFAR`（总线错误地址） |
+**本工程的实现选择了"直接打印"而不是"存到内存 + 重启后打印"**：
 
-重启后先检查 magic number，有值就把现场打出来。**这个功能在 P2 内存出错时救了不知道多少次**。
+| 方案 | 优点 | 缺点 |
+|---|---|---|
+| 存内存 + 重启打印 | 能自动恢复（看门狗场景必需） | 需要预留 RAM 区 + magic number + 启动时检查 |
+| **直接打印（当前）** | 实现简单，现场不丢 | 停住不恢复，必须手动复位 |
+
+选直接打印的理由：**本项目目前不做无人值守运行**，崩了人在旁边，看到串口就够。等 P3（USB 复合设备）需要长时间挂机时再补存内存那一套。
+
+**打印内容**：
+
+| 字段 | 来源 | 用途 |
+|---|---|---|
+| R0–R3 / R12 | 异常栈帧 | 函数参数残留，能反推"崩在哪个调用" |
+| **PC** | 异常栈帧 | **直接指向出错的那条指令**，最有价值 |
+| LR | 异常栈帧 | 返回地址，定位调用者 |
+| CFSR / HFSR | `SCB->CFSR` / `SCB->HFSR` | 故障分类 |
+| MMFAR / BFAR | 有效时打印 | 出错的内存地址 |
+
+CFSR 会被进一步拆成人话：`IBUSERR` / `PRECISERR` / `UNALIGNED` / `DIVBYZERO` / `INVSTATE` 等。
+
+#### 🔴 三个坑（都是上板前用反汇编发现的）
+
+**坑 1：函数必须 `__attribute__((naked))`**
+
+GCC 默认在函数最前面插 `push {r7}` 建栈帧。但进 HardFault 时**栈指针本身可能已经坏了**（栈溢出、野指针写穿），这句 push 会引发二次故障，现象是"崩了但串口一个字都没打出来"——恰好把这个调试手段废掉。
+
+反汇编对比：
+
+```asm
+; 不加 naked —— 多了两句
+0800fe04 <HardFault_Handler>:
+ 800fe04:  b480        push  {r7}          ← 🔴 危险
+ 800fe06:  af00        add   r7, sp, #0    ← 🔴 危险
+ 800fe08:  f3ef 8008   mrs   r0, MSP
+ ...
+; 加 naked —— 只剩三条
+0800fe04 <HardFault_Handler>:
+ 800fe04:  f3ef 8008   mrs   r0, MSP
+ 800fe08:  4671        mov   r1, lr
+ 800fe0a:  f004 bae5   b.w   BSP_Fault_Handler
+```
+
+naked 函数体内不能有 C 语句（编译器不生成序言/收尾），所以原来的 `while(1)` 也得挪进汇编——不过这里本来就"不返回"，由 `BSP_Fault_Handler` 结尾的死循环负责。
+
+**坑 2：栈帧要从 MSP 还是 PSP 取**
+
+Cortex-M 进异常时把 R0-R3/R12/LR/PC/xPSR 压到**异常前正在用的那个栈**上。哪个栈由 `EXC_RETURN`（即 LR）的 **bit2** 决定：
+
+| LR bit2 | 用的栈 | 场景 |
+|:---:|---|---|
+| 0 | MSP | 主上下文 / 中断里 |
+| 1 | PSP | FreeRTOS 任务里 |
+
+**选错栈会解析出完全无关的数值，比不打印还误导。** 所以入口汇编必须把 MSP 和 LR 都传进去。
+
+**坑 3：故障上下文里不能用 `printf`**
+
+- newlib 的 `vfprintf` 有静态缓冲区和 FILE 结构，故障前若正好在 printf 里崩，再进 printf 会二次故障
+- printf 还依赖 `_write` → `BSP_UART1_Send` 里的 `s_ready` 判断和互斥量
+
+所以 `bsp_fault.c` 自己实现了 `fb_putc/fb_puts/fb_puthex`，最后直接调**阻塞式** `HAL_UART_Transmit`。
+没有十进制转换函数：现场里有价值的数值（PC/CDSR/BFAR）都是地址或位域，十六进制更直观。
+
+#### 怎么验证（G1 判据 5）
+
+`App/Src/app_main.c` 里有个开关：
+
+```c
+#define APP_FAULT_INJECT    0   /* 改成 1 烧一次 */
+```
+
+改 1 之后上电会打印 `[APP] FAULT : injecting hard fault now...`，随后输出类似：
+
+```
+*** HARDFAULT ***
+
+stack: MSP
+PC   : 0x0800XXXX
+LR   : 0x0800XXXX
+R0   : 0x2000XXXX
+...
+CFSR : 0x00008200
+HFSR : 0x40000000
+BFSR : PRECISERR BFARVALID
+BFAR : 0x00000004
+--- halted, reset to reboot ---
+```
+
+`BFAR : 0x00000004` 正好是注入时写的那个非法地址，**这就是完整的证据链**：注入点 → 故障类型 → 出错地址，三者对得上。
+
+⚠️ 打开后永远到不了主循环，必须复位才能继续。
 
 ---
 
@@ -1379,8 +1463,8 @@ log_info("stack remain: %u words", remain);   // 应 > 栈大小的 20%
 | 2 | 三张测试图全对（纯色/竖条/棋盘/坐标点） | 肉眼比对 | ☑ |
 | 3 | `fps_probe` 三组数据落表 | 填满第 6.3 节的表 | ☑ |
 | 4 | LVGL 一个页面 ≥30fps | 界面滑动流畅、`fps_probe` 读数 | ☑ |
-| 5 | HardFault 注入能被捕获并打印现场 | 故意写非法地址 | ☐ |
-| 6 | `grep -r "HAL_" App/` 返回空 | 命令行检查 | ☐ |
+| 5 | HardFault 注入能被捕获并打印现场 | `APP_FAULT_INJECT=1` 烧一次，看串口 BFAR 是否等于注入地址 | ☐ |
+| 6 | `grep -r "HAL_" App/` 返回空 | 命令行检查（已查：仅注释中出现，无实际调用） | ☑ |
 | 7 | **陀螺仪静置三轴均值归零（95%CI 跨 0）** | 静置 ≥30 点，统计均值+标准差 | ☑ |
 | 8 | **界面标题显示 `CAL`** | 肉眼，不接串口也能判断标定生效 | ☑ |
 | 9 | **heart 栈余量 > 512 B** | `alive` 日志，实测 1512 B | ☑ |

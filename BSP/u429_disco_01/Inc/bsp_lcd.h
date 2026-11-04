@@ -175,6 +175,40 @@ BSP_Status_t BSP_LCD_DrawPixel(uint16_t x, uint16_t y, uint16_t color);
 /** @brief  取帧缓冲指针，供 LVGL 等需要自己写像素的模块用；未初始化返回 NULL */
 uint16_t *BSP_LCD_GetFrameBuffer(void);
 
+/**
+  * @brief  把带色键的 RGB565 图片叠到当前帧缓冲（色键像素不覆盖原内容）
+  * @param  x,y    左上角坐标
+  * @param  w,h    图片尺寸（不裁剪，调用者保证在屏内）
+  * @param  src    RGB565 像素，行优先紧密排列
+  * @param  key    代表"透明"的 RGB565 值，源图该颜色的像素会被跳过
+  * @retval BSP_OK / BSP_ERR_PARAM / BSP_ERR_NOT_INIT / BSP_ERR_HAL / BSP_ERR_TIMEOUT
+  *
+  * @note   🔴 走 DMA2D 的 M2M_BLEND + Color Mode（色键），**不是**软抠。
+  *         RGB565 没有 alpha 通道，所以透明只能用"某个颜色值代表透明"实现，
+  *         取模时要把被抠掉的区域填一个画面里绝不会出现的颜色。
+  *
+  * @note   ⚠️ 与 BSP_LCD_CopyTo 的区别只有一处：相同位置的源像素如果是
+  *         key 色，就**保留屏幕原内容**。其他像素行为一样（整块覆盖）。
+  */
+BSP_Status_t BSP_LCD_BlitColorKey(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                  const void *src, uint16_t key);
+
+/**
+  * @brief  画一个 A8 点阵字形（每像素 8 位覆盖度，已自带抗锯齿）
+  * @param  x,y    左上角坐标
+  * @param  w,h    字框尺寸（不裁剪，调用者保证在屏内）
+  * @param  bm     A8 点阵，行优先，w*h 字节
+  * @param  color  字色 RGB565
+  * @param  cov    整体覆盖度 0..255，0 表示不画。做淡入淡出时用它
+  *
+  * @note   🔴 这个函数走 **CPU 直写，不用 DMA2D**，是故意的：
+  *         16px 汉字只有 256 像素，DMA2D 的配置+轮询开销（几十 µs）
+  *         比循环本身还大。小面积搬运 DMA2D 反而更慢。
+  *         判据：< 约 2KB 的块用 CPU，更大的才值得上 DMA2D。
+  */
+BSP_Status_t BSP_LCD_DrawGlyphA8(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                 const uint8_t *bm, uint16_t color, uint8_t cov);
+
 /** @brief  返回屏幕宽度（像素）。写成函数而非宏，将来换屏上层代码不用改 */
 uint16_t BSP_LCD_GetWidth(void);
 

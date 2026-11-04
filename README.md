@@ -150,6 +150,7 @@ B0 基建 ──→ P1 姿态仪 ──→ P2 游戏机 ──→ P3 USB 复合 
 | [docs/projects/P2-handheld-game.md](docs/projects/P2-handheld-game.md) | 掌上游戏机：双缓冲 + 状态机 + FatFS |
 | [docs/projects/P3-usb-composite.md](docs/projects/P3-usb-composite.md) | USB 复合设备：HID + CDC |
 | [docs/projects/P4-mini-scope.md](docs/projects/P4-mini-scope.md) | 微型示波器：ADC + DMA + CMSIS-DSP FFT |
+| [docs/projects/C1-lcd-image-anim.md](docs/projects/C1-lcd-image-anim.md) | 比赛①：图片取模 + 色键叠加 + 30fps 动画 + 黑屏优化 |
 | [docs/appendix/A-bom.md](docs/appendix/A-bom.md) | 需要买的东西（三档预算） |
 | [docs/appendix/B-resources.md](docs/appendix/B-resources.md) | 参考手册章节、固件包路径 |
 | [docs/appendix/C-risk-exit.md](docs/appendix/C-risk-exit.md) | 时间盒、降级路径 |

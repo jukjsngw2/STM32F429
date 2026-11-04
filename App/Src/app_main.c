@@ -32,6 +32,8 @@
 #include "fps_probe.h"   /* G2 帧率基准，测完把 APP_FPS_PROBE 改回 0 */
 #include "app_lvgl.h"    /* B0.7：LVGL 初始化与显示/输入驱动 */
 #include "app_ui.h"      /* B0.7d：陀螺仪界面 */
+#include "app_lcd_img.h"  /* 比赛任务①：图片取模直显 */
+#include "app_lcd_anim.h" /* 比赛任务①：字符动画 */
 
 /* Private types -------------------------------------------------------------*/
 
@@ -137,6 +139,23 @@ static const AppBspInitItem_t s_bsp_init_table[] =
   *           （能打印），但还没建 UI（不会因为界面没刷而误判成"卡在界面"）。
   */
 #define APP_FAULT_INJECT    0   /* 判据 5 已验证通过，现场见 B0-bsp.md §8.3 */
+
+/**
+  * @brief 比赛任务①：中秋图 + 字符动画**常驻显示**
+  * @note  🔴 打开后进死循环，陀螺仪界面不再显示 —— 这就是"一直显示中秋画面"。
+  *        优先级高于下面的 APP_LCD_IMG_DEMO，两个都开时本项胜出。
+  */
+#define APP_LCD_ANIM_DEMO   1
+
+/**
+  * @brief 比赛任务①：只刷一张静态图然后交回 LVGL（旧方案，默认关）
+  * @note  与 APP_LCD_ANIM_DEMO 二选一。留着是为了对比"静态直显"和
+  *        "动画直显"两条路径，写文档时两边的耗时数据都要用。
+  */
+#define APP_LCD_IMG_DEMO    0
+
+/** @brief 图片停留时长（ms）。只影响多张图之间的间隔，单张图时无意义 */
+#define APP_LCD_IMG_HOLD    2000U
 
 /**
   * @brief HardFault 注入：执行一条 UDF（未定义指令）
@@ -297,6 +316,26 @@ App_Status_t App_Init(void)
     {
         return APP_ERR_BSP;
     }
+
+    /* ---- 比赛任务①：中秋图 + 字符动画，常驻显示 ----
+     * 🔴 位置：**紧跟 BSP 初始化之后**，而不是原来的流程末尾。
+     *    原位置在陀螺仪标定 + LVGL + UI 建好之后，实测黑屏约 1.6 秒：
+     *      SDRAM ~100ms + LCD 上电 ~200ms + 标定 200×6ms = 1200ms
+     *      + LVGL/UI 几十 ms          （板子晃动时标定失败还要 ×3 → 4 秒+）
+     *
+     *    而 App_LCDAnim_RunForever() 一旦进去就永不返回 —— 排在它后面的
+     *    标定、LVGL、UI 全都不可能显示出来，纯属白耗时间。
+     *    挪到最前面，黑屏只剩 BSP 初始化那 ~300ms，用户基本感知不到。
+     *
+     * ⚠️ 这是死循环，进去就不出来了。要恢复陀螺仪界面：
+     *    把 APP_LCD_ANIM_DEMO 改成 0。 */
+#if APP_LCD_ANIM_DEMO
+    printf("[APP] LCD ANIM: entering forever loop (bypassing gyro/LVGL)\r\n");
+    App_LCDAnim_RunForever();
+
+    /* 正常情况下永远到不了这里 */
+    printf("[APP] LCD ANIM: stopped\r\n");
+#endif
 
     /* SDRAM 全片自测（默认关闭）。⚠️ 会覆盖全部 8MB，若将来打开，
      * 必须确保它仍排在 BSP_LCD_Init 之前，否则会把帧缓冲冲掉。
@@ -471,6 +510,16 @@ App_Status_t App_Init(void)
         App_UI_SetCalibState((bias.valid != 0U) ? APP_UI_CAL_DONE
                                                 : APP_UI_CAL_FAILED);
     }
+
+#if APP_LCD_IMG_DEMO
+    App_LCDImg_PlayAll(APP_LCD_IMG_HOLD);
+
+    /* 把整屏标脏，让 LVGL 在调度器启动后的第一次 lv_timer_handler 里
+     * 重画自己。不标脏的话，LVGL 认为屏幕上还是它上次画的内容
+     * （它不知道我们用 DMA2D 直接改了帧缓冲），于是什么也不刷，
+     * 结果是图片一直留在屏上、界面永远不回来。 */
+    lv_obj_invalidate(lv_scr_act());
+#endif
 
     printf("[APP] ---- init done ----\r\n");
 

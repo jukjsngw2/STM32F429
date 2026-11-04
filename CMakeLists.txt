@@ -71,6 +71,11 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_retarget.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_lvgl.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_ui.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_lcd_img.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_lcd_anim.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/lcd_img_moon.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/font_kai16.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/font_kai28.c
 
     # ---- BSP 板级：绑本板引脚的部分 ----
     # bsp_common.c     错误码字符串化 + 空转延时（无引脚依赖）

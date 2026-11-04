@@ -144,8 +144,9 @@ static const AppBspInitItem_t s_bsp_init_table[] =
   * @brief 比赛任务①：中秋图 + 字符动画**常驻显示**
   * @note  🔴 打开后进死循环，陀螺仪界面不再显示 —— 这就是"一直显示中秋画面"。
   *        优先级高于下面的 APP_LCD_IMG_DEMO，两个都开时本项胜出。
+  *        ⚠️ 比赛已结束，默认关闭，恢复正常启动流程。要重看动画改回 1。
   */
-#define APP_LCD_ANIM_DEMO   1
+#define APP_LCD_ANIM_DEMO   0
 
 /**
   * @brief 比赛任务①：只刷一张静态图然后交回 LVGL（旧方案，默认关）
@@ -317,18 +318,14 @@ App_Status_t App_Init(void)
         return APP_ERR_BSP;
     }
 
-    /* ---- 比赛任务①：中秋图 + 字符动画，常驻显示 ----
-     * 🔴 位置：**紧跟 BSP 初始化之后**，而不是原来的流程末尾。
-     *    原位置在陀螺仪标定 + LVGL + UI 建好之后，实测黑屏约 1.6 秒：
-     *      SDRAM ~100ms + LCD 上电 ~200ms + 标定 200×6ms = 1200ms
-     *      + LVGL/UI 几十 ms          （板子晃动时标定失败还要 ×3 → 4 秒+）
+    /* ---- 比赛任务①：中秋图 + 字符动画，常驻显示（默认关闭） ----
+     * 🔴 位置：**紧跟 BSP 初始化之后**，而不是流程末尾。
+     *    App_LCDAnim_RunForever() 一旦进去就永不返回，排在它后面的
+     *    陀螺仪标定（1200ms）、LVGL、UI 全都不可能显示出来，纯白耗。
+     *    挪到最前面，黑屏只剩 BSP 初始化那 ~490ms。
      *
-     *    而 App_LCDAnim_RunForever() 一旦进去就永不返回 —— 排在它后面的
-     *    标定、LVGL、UI 全都不可能显示出来，纯属白耗时间。
-     *    挪到最前面，黑屏只剩 BSP 初始化那 ~300ms，用户基本感知不到。
-     *
-     * ⚠️ 这是死循环，进去就不出来了。要恢复陀螺仪界面：
-     *    把 APP_LCD_ANIM_DEMO 改成 0。 */
+     * ⚠️ 这是死循环。比赛已结束，开关默认改成 0，恢复正常启动。
+     *    要重看动画把 APP_LCD_ANIM_DEMO 改回 1。 */
 #if APP_LCD_ANIM_DEMO
     printf("[APP] LCD ANIM: entering forever loop (bypassing gyro/LVGL)\r\n");
     App_LCDAnim_RunForever();

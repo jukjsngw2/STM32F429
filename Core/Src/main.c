@@ -21,6 +21,7 @@
 #include "cmsis_os.h"
 #include "crc.h"
 #include "dma2d.h"
+#include "fatfs.h"
 #include "i2c.h"
 #include "ltdc.h"
 #include "spi.h"
@@ -105,6 +106,10 @@ int main(void)
   MX_SPI5_Init();
   MX_TIM1_Init();
   MX_USART1_UART_Init();
+  MX_SPI4_Init();
+  MX_TIM2_Init();
+  MX_UART5_Init();
+  MX_FATFS_Init();
   /* USER CODE BEGIN 2 */
 
   /* ---- 应用层初始化 ----

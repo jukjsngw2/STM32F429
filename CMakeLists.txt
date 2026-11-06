@@ -76,8 +76,21 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/lcd_img_moon.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/font_kai16.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/font_kai28.c
-    # app_sd_card.c     TF 卡 + FatFs 读写自检（比赛任务③）
-    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_sd_card.c
+    # ---- 自检模块：统一 app_test_* 前缀，入口只有 app_test.h 一个 ----
+    # app_test_runner.c     函数表 + 调度任务 + 汇总
+    # app_test_sd.c         SD 卡（挂载/列目录/读写校验）
+    # app_test_max30100.c   心率血氧（采 8 秒）
+    # app_test_sensor.c     编码器 / AHT20 / BMP280
+    # app_test_eeprom.c     AT24C64 跨页读写校验
+    # app_test_jy901s.c     JY901S 串口姿态（收 2 秒帧）
+    # app_freertos_hooks.c  FreeRTOS 故障钩子（栈溢出 / 堆耗尽），强符号覆盖 freertos.c 的 weak
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_freertos_hooks.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_test_runner.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_test_sd.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_test_max30100.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_test_sensor.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_test_eeprom.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_test_jy901s.c
 
     # ---- BSP 板级：绑本板引脚的部分 ----
     # bsp_common.c     错误码字符串化 + 空转延时（无引脚依赖）
@@ -93,6 +106,18 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_fault.c
     # bsp_sd.c         TF 卡板级适配（SPI4 + PE4），实现 sd_spi 要的 4 个 IO 回调
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_sd.c
+    # bsp_max30100.c   心率血氧 MAX30100（I2C3）+ 心率血氧算法
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_max30100.c
+    # bsp_encoder.c    旋转编码器（TIM2 硬件编码器模式）
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_encoder.c
+    # bsp_aht20.c      温湿度 AHT20（I2C3）
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_aht20.c
+    # bsp_bmp280.c     气压温度 BMP280（I2C3）+ 手册补偿算法
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_bmp280.c
+    # bsp_at24c64.c    EEPROM AT24C64（I2C3 / 0x50），写操作按 32B 页拆分
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_at24c64.c
+    # bsp_jy901s.c     JY901S 姿态模块（UART5），占全局 UART RX 回调
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_jy901s.c
 
     # ---- BSP 芯片级：与引脚无关的器件驱动 ----
     # ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/l3gd20/src/l3gd20.c

@@ -62,15 +62,27 @@ typedef struct
   *        ⚠️ 触摸接不上（ERR_ID）先量 I2C3 的 SCL/SDA 上拉，地址是 0x41
   *           （不是官方文档写的 0x82）。
   *        GYRO 目前是占位实现（返回 ERR_NOT_INIT），B0.6 实现后改回 1。
+  *
+  * 【为什么表里没有 MAX30100 / AHT20 / BMP280 / 编码器】
+  *   它们是**外接模块**，不是板上焊死的。四个都可能没接、可能接错脚，
+  *   而启动流程不该因为一个可选模块就多花时间（I2C 无应答每个要等 50ms
+  *   超时）或者打一堆红字。
+  *
+  *   这几个的初始化统一由 `app_test_*` 在自检时完成 —— 自检本来就要
+  *   Init 一次，启动阶段再 Init 等于重复劳动，而且没人用那个状态。
+  *
+  *   本表只放**板上固有、缺了就开不了机**的东西（灯、内存、屏、按键、触摸）。
+  *   将来某个传感器变成业务必需（比如心率界面），它的 Init 也应该落在
+  *   对应任务里，而不是这里 —— 否则会重蹈"开机等它超时"的覆辙。
   */
 static const AppBspInitItem_t s_bsp_init_table[] =
 {
-    { "LED  ", BSP_LED_Init,   1U },
-    { "SDRAM", BSP_SDRAM_Init, 1U },
-    { "KEY  ", BSP_KEY_Init,   0U },
-    { "LCD  ", BSP_LCD_Init,   1U },
-    { "TOUCH", BSP_Touch_Init, 0U },
-    { "GYRO ", BSP_Gyro_Init,  0U },
+    { "LED  ", BSP_LED_Init,        1U },
+    { "SDRAM", BSP_SDRAM_Init,      1U },
+    { "KEY  ", BSP_KEY_Init,        0U },
+    { "LCD  ", BSP_LCD_Init,        1U },
+    { "TOUCH", BSP_Touch_Init,      0U },
+    { "GYRO ", BSP_Gyro_Init,       0U },
 };
 
 #define APP_BSP_INIT_COUNT  (sizeof(s_bsp_init_table) / sizeof(s_bsp_init_table[0]))

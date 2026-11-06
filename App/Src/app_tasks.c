@@ -26,14 +26,15 @@
 #include "bsp_gyro.h"
 #include "app_lvgl.h"           /* App_LVGL_Process / APP_UI_TICK_MS */
 #include "app_ui.h"             /* App_UI_Update / g_gyro_sample */
-#include "app_sd_card.h"        /* App_SDCard_SelfTest（比赛任务③） */
+#include "app_test.h"           /* 统一自检：表驱动调度 + 各测试项 */
+#include "app_freertos_hooks.h" /* 堆分配失败计数（栈溢出走停机，日志在这里没用） */
 #include "cmsis_os.h"
 
 /* 任务句柄。CubeMX 只保留 defaultTaskHandle，这三个归 App 层 */
 osThreadId AppKeyTaskHandle   = NULL;
 osThreadId AppHeartTaskHandle = NULL;
 osThreadId AppTouchTaskHandle = NULL;
-osThreadId AppSdTaskHandle    = NULL;
+osThreadId AppSelfTestHandle  = NULL;
 
 /** @brief 触摸任务写给 LVGL 的当前触点（详见 app_tasks.h 的说明） */
 App_TouchPoint_t g_touch_point = { 0U, 0U, 0U };
@@ -92,10 +93,10 @@ static StackType_t  s_key_stack[APP_TASK_STACK_KEY_WORDS];
 static StackType_t  s_heart_stack[APP_TASK_STACK_HEART_WORDS];
 static StackType_t  s_touch_stack[APP_TASK_STACK_TOUCH_WORDS];
 
-/* SD 自检任务的栈和 TCB 跟着开关一起编译，关掉时不占 .bss（省 1116 B） */
-#if APP_SD_SELFTEST_ENABLE
-static StaticTask_t s_sd_tcb;
-static StackType_t  s_sd_stack[APP_TASK_STACK_SD_WORDS];
+/* 自检任务的栈和 TCB 跟着开关一起编译，关掉时不占 .bss（省 1628 B） */
+#if APP_TEST_ENABLE
+static StaticTask_t s_selftest_tcb;
+static StackType_t  s_selftest_stack[APP_TASK_STACK_SELFTEST_WORDS];
 #endif
 
 /**
@@ -371,9 +372,12 @@ void StartAppHeartTask(void const *argument)
 
         if ((beat % ALIVE_TICKS) == 0U)                     /* 存活日志 10s 一行 */
         {
-            /* free = 栈高水位剩余字节；持续变小就要加大 APP_TASK_STACK_*_WORDS */
+            /* free = 栈高水位剩余字节；持续变小就要加大 APP_TASK_STACK_*_WORDS。
+             * heap_fail = FreeRTOS 堆（32KB）分配失败累计次数，非 0 说明
+             * 有模块在偷偷吃空堆（FatFs 的 buff / 动态 RTOS 对象）。
+             * ⚠️ newlib 的 malloc（512B 那套）失败不会体现在这里。 */
             APP_Printf("[APP] alive: beat=%lu | free key %lu B / heart %lu B / "
-                   "touch %lu B\r\n",
+                   "touch %lu B | heap_fail %u\r\n",
                    (unsigned long)beat,
                    (unsigned long)(uxTaskGetStackHighWaterMark(
                                        (TaskHandle_t)AppKeyTaskHandle)
@@ -383,64 +387,44 @@ void StartAppHeartTask(void const *argument)
                                    * sizeof(StackType_t)),
                    (unsigned long)(uxTaskGetStackHighWaterMark(
                                        (TaskHandle_t)AppTouchTaskHandle)
-                                   * sizeof(StackType_t)));
+                                   * sizeof(StackType_t)),
+                   (unsigned)App_FreeRtosHook_MallocFailCount());
         }
     }
 }
 
-#if APP_SD_SELFTEST_ENABLE
+#if APP_TEST_ENABLE
 /**
-  * @brief  SD 卡读写自检任务（比赛任务③）
-  * @note   **一次性任务**：跑完自检就 vTaskDelete(NULL) 自杀，之后不再占 CPU。
+  * @brief  统一自检任务 —— 按表跑完所有测试项后自杀
+  * @note   它自己不含任何测试逻辑，只是 `App_Test_RunAll()` 的壳。
+  *         加测试项去改 `app_selftest.c` 的表，不用碰这里。
   *
-  *         🔴 为什么必须单开一个任务，而不是在 App_Init() 里调：
-  *            `f_mount()` 会走到 `USER_initialize()` → `BSP_SD_Init()` →
-  *            `HAL_Delay()`。调度器启动前 uwTick 是冻的，HAL_Delay 不返回，
-  *            主流程会永久卡死在那儿，连任务都创建不出来。
+  *         🔴 为什么必须单开一个任务：
+  *            SD 卡的 f_mount、MAX30100 的采样都要求调度器已启动
+  *            （内部有 HAL_Delay / osDelay），不能在 App_Init() 里跑。
   *
-  *         🔴 为什么优先级最低（1）：
-  *            自检含 SD 初始化（10~300ms）+ 若干文件操作，全程几十万次
-  *            SPI 轮询。放到高优先级会让界面卡顿。慢一点没人在意，
-  *            屏幕卡一下用户立刻能感觉到。
+  *         🔴 为什么优先级 1：整套跑 12~15 秒，全程只是读传感器和打印。
+  *            放高了会打断 LVGL 的 10ms 刷新，界面肉眼可见地卡。
   */
-void StartAppSdTask(void const *argument)
+void StartAppSelfTestTask(void const *argument)
 {
-    App_SDCard_Info_t info;
-    BSP_Status_t      ret;
+    App_Test_Summary_t sum;
 
     (void)argument;
 
     APP_Printf("[TASK] %s started (prio %u, stack %u B)\r\n",
-               APP_TASK_NAME_SD,
-               (unsigned)APP_TASK_PRIO_SD,
-               (unsigned)APP_TASK_STACK_SD_BYTES);
+               APP_TASK_NAME_SELFTEST,
+               (unsigned)APP_TASK_PRIO_SELFTEST,
+               (unsigned)APP_TASK_STACK_SELFTEST_BYTES);
 
-    ret = App_SDCard_SelfTest(&info);
-
-    if (ret == BSP_OK)
-    {
-        APP_Printf("[SD] RESULT: PASS | %lu MB | mount %lu ms | "
-                   "write %lu ms | read %lu ms | %u entries\r\n",
-                   (unsigned long)info.capacity_mb,
-                   (unsigned long)info.mount_ms,
-                   (unsigned long)info.write_ms,
-                   (unsigned long)info.read_ms,
-                   (unsigned)info.entries);
-    }
-    else
-    {
-        /* 失败原因在 App_SDCard_SelfTest 内部已经逐条打过了，
-         * 这里只补一行汇总结论，方便日志里一眼扫到。 */
-        APP_Printf("[SD] RESULT: FAIL (%s)\r\n", BSP_StatusToStr(ret));
-    }
+    App_Test_RunAll(&sum);
 
     /* 自杀前把句柄置空，避免别处误用已删除的任务 */
-    AppSdTaskHandle = NULL;
+    AppSelfTestHandle = NULL;
 
-    /* 一次性任务，跑完就退。静态分配的栈和 TCB 不会回收，但也不再调度。 */
     vTaskDelete(NULL);
 }
-#endif /* APP_SD_SELFTEST_ENABLE */
+#endif /* APP_TEST_ENABLE */
 
 /**
   * @brief  创建 App 的三个任务
@@ -506,25 +490,24 @@ uint8_t App_TasksCreate(void)
         return 1U;
     }
 
-#if APP_SD_SELFTEST_ENABLE
-    /* SD 自检任务：优先级最低，一次性，跑完自杀。
-     * ⚠️ 创建失败不算致命 —— 存储功能缺失不应该让整机起不来，
-     *    打个警告继续走（用户至少还能看到陀螺仪界面）。 */
-    AppSdTaskHandle = (osThreadId)xTaskCreateStatic(
-        (TaskFunction_t)StartAppSdTask,
-        APP_TASK_NAME_SD,
-        APP_TASK_STACK_SD_WORDS,
+#if APP_TEST_ENABLE
+    /* 统一自检任务：优先级最低，跑完全部测试项后自杀。
+     * ⚠️ 创建失败不算致命 —— 自检缺失不该阻止开机。 */
+    AppSelfTestHandle = (osThreadId)xTaskCreateStatic(
+        (TaskFunction_t)StartAppSelfTestTask,
+        APP_TASK_NAME_SELFTEST,
+        APP_TASK_STACK_SELFTEST_WORDS,
         NULL,
-        (UBaseType_t)APP_TASK_PRIO_SD,
-        s_sd_stack,
-        &s_sd_tcb);
+        (UBaseType_t)APP_TASK_PRIO_SELFTEST,
+        s_selftest_stack,
+        &s_selftest_tcb);
 
-    if (AppSdTaskHandle == NULL)
+    if (AppSelfTestHandle == NULL)
     {
-        APP_Printf("[TASK] WARN: create %s failed (SD check skipped)\r\n",
-                   APP_TASK_NAME_SD);
+        APP_Printf("[TASK] WARN: create %s failed (self test skipped)\r\n",
+                   APP_TASK_NAME_SELFTEST);
     }
-#endif /* APP_SD_SELFTEST_ENABLE */
+#endif /* APP_TEST_ENABLE */
 
     APP_Printf("[TASK] created (static): %s prio=%u stack=%uB, "
            "%s prio=%u stack=%uB, %s prio=%u stack=%uB, heap free %u B\r\n",

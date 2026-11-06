@@ -1,6 +1,6 @@
 /**
   ******************************************************************************
-  * @file    app_sd_card.c
+  * @file    app_test_sd.c
   * @brief   TF 卡 + FatFs 读写自检（比赛任务③）
   ******************************************************************************
   *
@@ -30,7 +30,7 @@
   */
 
 /* Includes ------------------------------------------------------------------*/
-#include "app_sd_card.h"
+#include "app_test.h"
 #include "app_retarget.h"
 #include "bsp_sd.h"
 #include "fatfs.h"          /* USERPath / USERFatFS / f_mount */
@@ -95,7 +95,7 @@ static const char *sd_fr_str(FRESULT fr)
 }
 
 /**
-  * @brief  遍历根目录并打印，最多 APP_SD_MAX_LIST 条
+  * @brief  遍历根目录并打印，最多 APP_TEST_SD_MAX_LIST 条
   * @retval 实际列出的条目数；失败返回 UINT16_MAX
   */
 static uint16_t sd_list_root(void)
@@ -122,7 +122,7 @@ static uint16_t sd_list_root(void)
             break;
         }
 
-        if (n < APP_SD_MAX_LIST)
+        if (n < APP_TEST_SD_MAX_LIST)
         {
             /* fno.fattrib 的 bit0 是只读，bit4 是目录（AM_DIR） */
             APP_Printf("[SD]  %-12s %8lu B %s\r\n",
@@ -151,10 +151,10 @@ static BSP_Status_t sd_write_read_verify(uint32_t *write_ms, uint32_t *read_ms)
     UINT    bw = 0U;
     UINT    br = 0U;
     uint32_t t0;
-    const UINT len = (UINT)strlen(APP_SD_TEST_TEXT);
+    const UINT len = (UINT)strlen(APP_TEST_SD_TEXT);
 
     /* ---- 写 ---- */
-    fr = f_open(&s_fil, APP_SD_TEST_FILE, FA_CREATE_ALWAYS | FA_WRITE);
+    fr = f_open(&s_fil, APP_TEST_SD_FILE, FA_CREATE_ALWAYS | FA_WRITE);
     if (fr != FR_OK)
     {
         APP_Printf("[SD] open(write) failed: %s (%d)\r\n", sd_fr_str(fr), (int)fr);
@@ -163,7 +163,7 @@ static BSP_Status_t sd_write_read_verify(uint32_t *write_ms, uint32_t *read_ms)
 
     t0 = HAL_GetTick();
 
-    fr = f_write(&s_fil, APP_SD_TEST_TEXT, len, &bw);
+    fr = f_write(&s_fil, APP_TEST_SD_TEXT, len, &bw);
 
     /* 🔴 必须 f_close：f_write 只是写进 FatFs 的缓冲，
      *    不 close 的话目录项和数据都不落盘，后面重开读会是空文件。 */
@@ -185,7 +185,7 @@ static BSP_Status_t sd_write_read_verify(uint32_t *write_ms, uint32_t *read_ms)
                (unsigned)bw, (unsigned long)((write_ms != 0) ? *write_ms : 0U));
 
     /* ---- 读回 ---- */
-    fr = f_open(&s_fil, APP_SD_TEST_FILE, FA_READ);
+    fr = f_open(&s_fil, APP_TEST_SD_FILE, FA_READ);
     if (fr != FR_OK)
     {
         APP_Printf("[SD] open(read) failed: %s (%d)\r\n", sd_fr_str(fr), (int)fr);
@@ -211,7 +211,7 @@ static BSP_Status_t sd_write_read_verify(uint32_t *write_ms, uint32_t *read_ms)
     }
 
     /* ---- 比对 ---- */
-    if (memcmp(s_buf, APP_SD_TEST_TEXT, len) != 0)
+    if (memcmp(s_buf, APP_TEST_SD_TEXT, len) != 0)
     {
         APP_Printf("[SD] VERIFY FAILED: content mismatch\r\n");
 
@@ -224,7 +224,7 @@ static BSP_Status_t sd_write_read_verify(uint32_t *write_ms, uint32_t *read_ms)
         APP_Printf("\r\n[SD]   write: ");
         for (uint32_t i = 0U; (i < 16U) && (i < len); i++)
         {
-            APP_Printf("%02X ", (uint8_t)APP_SD_TEST_TEXT[i]);
+            APP_Printf("%02X ", (uint8_t)APP_TEST_SD_TEXT[i]);
         }
         APP_Printf("\r\n");
 
@@ -237,7 +237,7 @@ static BSP_Status_t sd_write_read_verify(uint32_t *write_ms, uint32_t *read_ms)
 
 /* Exported functions --------------------------------------------------------*/
 
-BSP_Status_t App_SDCard_ListRoot(App_SDCard_Info_t *info)
+BSP_Status_t App_Test_SDCard_ListOnly(App_Test_SDInfo_t *info)
 {
     FRESULT fr;
     uint32_t t0;
@@ -310,12 +310,12 @@ BSP_Status_t App_SDCard_ListRoot(App_SDCard_Info_t *info)
     return BSP_OK;
 }
 
-BSP_Status_t App_SDCard_SelfTest(App_SDCard_Info_t *info)
+BSP_Status_t App_Test_SDCard_Sample(App_Test_SDInfo_t *info)
 {
     BSP_Status_t ret;
 
     /* 前半段与 ListRoot 完全相同，复用，避免两处各写一份挂载逻辑 */
-    ret = App_SDCard_ListRoot(info);
+    ret = App_Test_SDCard_ListOnly(info);
     if (ret != BSP_OK)
     {
         return ret;
@@ -336,13 +336,26 @@ BSP_Status_t App_SDCard_SelfTest(App_SDCard_Info_t *info)
                                (info != 0) ? &info->read_ms  : 0);
 
     /* 不管成败都删掉测试文件，别在别人卡里留垃圾 */
-    if (f_unlink(APP_SD_TEST_FILE) == FR_OK)
+    if (f_unlink(APP_TEST_SD_FILE) == FR_OK)
     {
-        APP_Printf("[SD] cleanup: %s removed\r\n", APP_SD_TEST_FILE);
+        APP_Printf("[SD] cleanup: %s removed\r\n", APP_TEST_SD_FILE);
     }
 
     (void)f_mount(NULL, USERPath, 0);
 
     APP_Printf("[SD] ==== %s ====\r\n\r\n", (ret == BSP_OK) ? "PASS" : "FAIL");
     return ret;
+}
+
+/* Exported functions ---- 表驱动入口 --------------------------------------- */
+
+/**
+  * @brief  SD 卡自检（统一签名，供 app_test_runner 的表调用）
+  * @note   明细统计在自检内部已经打到日志里了，这里不往外传 ——
+  *         表里的项只需要一个 BSP_Status_t。要拿明细请调
+  *         `App_Test_SDCard_Sample(&info)`。
+  */
+BSP_Status_t App_Test_SDCard(void)
+{
+    return App_Test_SDCard_Sample(NULL);
 }

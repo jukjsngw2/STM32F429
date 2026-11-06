@@ -60,9 +60,24 @@
 extern HCD_HandleTypeDef hhcd_USB_OTG_HS;
 extern DMA2D_HandleTypeDef hdma2d;
 extern LTDC_HandleTypeDef hltdc;
+extern UART_HandleTypeDef huart5;
 extern TIM_HandleTypeDef htim6;
 
 /* USER CODE BEGIN EV */
+
+/**
+  * @brief 把 naked 属性补在**声明**上，而不是函数签名行
+  * @note  🔴 CubeMX 每次 GENERATE CODE 都会重写 `void HardFault_Handler(void)`
+  *        这一行（它不归 USER CODE 管），写在签名行上的 `__attribute__((naked))`
+  *        会被无声抹掉。2026-11-06 就这么丢过一次：函数体还在，序言回来了，
+  *        汇编里多出 `push {r7}`，于是 `mrs r0, MSP` 读到的栈指针偏 4 字节，
+  *        BSP_Fault_Handler 解出来的所有寄存器全部错位 —— 有输出，但是假现场。
+  *
+  *        GCC 允许属性来自先前的声明，所以放这里能长期存活。
+  *        验证方法：`objdump -d --disassemble=HardFault_Handler`，第一条必须是
+  *        `mrs r0, MSP`，出现 `push` 就说明又丢了。
+  */
+void HardFault_Handler(void) __attribute__((naked));
 
 /* USER CODE END EV */
 
@@ -86,19 +101,8 @@ void NMI_Handler(void)
 
 /**
   * @brief This function handles Hard fault interrupt.
-  *
-  * @note  🔴 为什么用 __attribute__((naked))：
-  *        GCC 在普通函数最前面会插一句 `push {r7}` 建栈帧。
-  *        而进 HardFault 时栈指针本身可能已经是坏的（栈溢出、野指针写穿），
-  *        这句 push 会触发二次故障 → 锁死在故障里，串口一个字都出不来。
-  *        这个调试手段的价值全在"崩溃时还能打印"，所以必须 naked。
-  *
-  *        naked 函数体内不能有 C 语句（编译器不给它生成序言/收尾），
-  *        所以 while(1) 也挪进了汇编里。
-  *
-  * @note  ⚠️ 本函数体全部在 USER CODE 段内，CubeMX 重新生成不会丢。
   */
-__attribute__((naked)) void HardFault_Handler(void)
+void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
 
@@ -110,6 +114,11 @@ __attribute__((naked)) void HardFault_Handler(void)
   );
 
   /* USER CODE END HardFault_IRQn 0 */
+  while (1)
+  {
+    /* USER CODE BEGIN W1_HardFault_IRQn 0 */
+    /* USER CODE END W1_HardFault_IRQn 0 */
+  }
 }
 
 /**
@@ -201,6 +210,20 @@ void EXTI15_10_IRQHandler(void)
   /* USER CODE BEGIN EXTI15_10_IRQn 1 */
 
   /* USER CODE END EXTI15_10_IRQn 1 */
+}
+
+/**
+  * @brief This function handles UART5 global interrupt.
+  */
+void UART5_IRQHandler(void)
+{
+  /* USER CODE BEGIN UART5_IRQn 0 */
+
+  /* USER CODE END UART5_IRQn 0 */
+  HAL_UART_IRQHandler(&huart5);
+  /* USER CODE BEGIN UART5_IRQn 1 */
+
+  /* USER CODE END UART5_IRQn 1 */
 }
 
 /**

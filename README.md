@@ -152,6 +152,7 @@ B0 基建 ──→ P1 姿态仪 ──→ P2 游戏机 ──→ P3 USB 复合 
 | [docs/projects/P4-mini-scope.md](docs/projects/P4-mini-scope.md) | 微型示波器：ADC + DMA + CMSIS-DSP FFT |
 | [docs/projects/C1-lcd-image-anim.md](docs/projects/C1-lcd-image-anim.md) | 比赛①：图片取模 + 色键叠加 + 30fps 动画 + 黑屏优化 |
 | [docs/projects/C2-freertos.md](docs/projects/C2-freertos.md) | 比赛②：FreeRTOS 移植 + 多任务 + 优先级与栈调校 |
+| [docs/projects/C3-sdcard-fatfs.md](docs/projects/C3-sdcard-fatfs.md) | 比赛③：SPI TF 卡 + FatFs 文件读写 + 内存配置 |
 | [docs/appendix/A-bom.md](docs/appendix/A-bom.md) | 需要买的东西（三档预算） |
 | [docs/appendix/B-resources.md](docs/appendix/B-resources.md) | 参考手册章节、固件包路径 |
 | [docs/appendix/C-risk-exit.md](docs/appendix/C-risk-exit.md) | 时间盒、降级路径 |

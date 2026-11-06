@@ -76,6 +76,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/lcd_img_moon.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/font_kai16.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/font_kai28.c
+    # app_sd_card.c     TF 卡 + FatFs 读写自检（比赛任务③）
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_sd_card.c
 
     # ---- BSP 板级：绑本板引脚的部分 ----
     # bsp_common.c     错误码字符串化 + 空转延时（无引脚依赖）
@@ -89,14 +91,28 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_touch.c
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_gyro.c
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_fault.c
+    # bsp_sd.c         TF 卡板级适配（SPI4 + PE4），实现 sd_spi 要的 4 个 IO 回调
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_sd.c
 
     # ---- BSP 芯片级：与引脚无关的器件驱动 ----
     # ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/l3gd20/src/l3gd20.c
     # ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/ili9341/src/ili9341.c
+    # sd_spi.c   SPI 模式 SD/TF 卡协议层（ST 官方，只依赖 4 个 IO 回调）
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/sd_spi/src/sd_spi.c
 
     # ---- BSP 工具层 ----
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Framework/Src/fps_probe.c
 )
+
+# ★ 这里**不要**再列 FatFs 的源文件（ff.c / diskio.c / ff_gen_drv.c /
+#   user_diskio.c / fatfs.c）。CubeMX 已经在 cmake/stm32cubemx/CMakeLists.txt
+#   里建了 FatFs 的 OBJECT 库并挂进 MX_LINK_LIBS，重复列会导致符号重定义。
+#   （2026-11-06 踩过一次：ff.c 被编译两遍，链接时才炸。）
+#
+# ★ 也不要加 option/ccsbcs.c。它开头有 #if !_TBLDEF || !_USE_LFN 的 #error，
+#   而本工程 _USE_LFN = 0（只用 8.3 短名），不需要码表转换，加进去直接编译失败。
+#   将来若要支持中文长文件名，得在 ffconf.h 改 _USE_LFN=1 + _CODE_PAGE=936，
+#   并按 CubeMX 的做法引入 cc936.c。
 
 # =============================================================================
 #  【用户区 2】头文件搜索路径
@@ -113,7 +129,13 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Inc
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/l3gd20/inc
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/ili9341/inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/sd_spi/inc
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Framework/Inc
+
+    # ---- FatFs ----
+    ${CMAKE_CURRENT_SOURCE_DIR}/Middlewares/Third_Party/FatFs/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/FATFS/App
+    ${CMAKE_CURRENT_SOURCE_DIR}/FATFS/Target
 )
 
 # =============================================================================

@@ -26,12 +26,14 @@
 #include "bsp_gyro.h"
 #include "app_lvgl.h"           /* App_LVGL_Process / APP_UI_TICK_MS */
 #include "app_ui.h"             /* App_UI_Update / g_gyro_sample */
+#include "app_sd_card.h"        /* App_SDCard_SelfTest（比赛任务③） */
 #include "cmsis_os.h"
 
 /* 任务句柄。CubeMX 只保留 defaultTaskHandle，这三个归 App 层 */
 osThreadId AppKeyTaskHandle   = NULL;
 osThreadId AppHeartTaskHandle = NULL;
 osThreadId AppTouchTaskHandle = NULL;
+osThreadId AppSdTaskHandle    = NULL;
 
 /** @brief 触摸任务写给 LVGL 的当前触点（详见 app_tasks.h 的说明） */
 App_TouchPoint_t g_touch_point = { 0U, 0U, 0U };
@@ -89,6 +91,12 @@ static StaticTask_t s_touch_tcb;
 static StackType_t  s_key_stack[APP_TASK_STACK_KEY_WORDS];
 static StackType_t  s_heart_stack[APP_TASK_STACK_HEART_WORDS];
 static StackType_t  s_touch_stack[APP_TASK_STACK_TOUCH_WORDS];
+
+/* SD 自检任务的栈和 TCB 跟着开关一起编译，关掉时不占 .bss（省 1116 B） */
+#if APP_SD_SELFTEST_ENABLE
+static StaticTask_t s_sd_tcb;
+static StackType_t  s_sd_stack[APP_TASK_STACK_SD_WORDS];
+#endif
 
 /**
   * @brief 零偏（原始 LSB），开机标定后取一次，之后只读
@@ -380,6 +388,60 @@ void StartAppHeartTask(void const *argument)
     }
 }
 
+#if APP_SD_SELFTEST_ENABLE
+/**
+  * @brief  SD 卡读写自检任务（比赛任务③）
+  * @note   **一次性任务**：跑完自检就 vTaskDelete(NULL) 自杀，之后不再占 CPU。
+  *
+  *         🔴 为什么必须单开一个任务，而不是在 App_Init() 里调：
+  *            `f_mount()` 会走到 `USER_initialize()` → `BSP_SD_Init()` →
+  *            `HAL_Delay()`。调度器启动前 uwTick 是冻的，HAL_Delay 不返回，
+  *            主流程会永久卡死在那儿，连任务都创建不出来。
+  *
+  *         🔴 为什么优先级最低（1）：
+  *            自检含 SD 初始化（10~300ms）+ 若干文件操作，全程几十万次
+  *            SPI 轮询。放到高优先级会让界面卡顿。慢一点没人在意，
+  *            屏幕卡一下用户立刻能感觉到。
+  */
+void StartAppSdTask(void const *argument)
+{
+    App_SDCard_Info_t info;
+    BSP_Status_t      ret;
+
+    (void)argument;
+
+    APP_Printf("[TASK] %s started (prio %u, stack %u B)\r\n",
+               APP_TASK_NAME_SD,
+               (unsigned)APP_TASK_PRIO_SD,
+               (unsigned)APP_TASK_STACK_SD_BYTES);
+
+    ret = App_SDCard_SelfTest(&info);
+
+    if (ret == BSP_OK)
+    {
+        APP_Printf("[SD] RESULT: PASS | %lu MB | mount %lu ms | "
+                   "write %lu ms | read %lu ms | %u entries\r\n",
+                   (unsigned long)info.capacity_mb,
+                   (unsigned long)info.mount_ms,
+                   (unsigned long)info.write_ms,
+                   (unsigned long)info.read_ms,
+                   (unsigned)info.entries);
+    }
+    else
+    {
+        /* 失败原因在 App_SDCard_SelfTest 内部已经逐条打过了，
+         * 这里只补一行汇总结论，方便日志里一眼扫到。 */
+        APP_Printf("[SD] RESULT: FAIL (%s)\r\n", BSP_StatusToStr(ret));
+    }
+
+    /* 自杀前把句柄置空，避免别处误用已删除的任务 */
+    AppSdTaskHandle = NULL;
+
+    /* 一次性任务，跑完就退。静态分配的栈和 TCB 不会回收，但也不再调度。 */
+    vTaskDelete(NULL);
+}
+#endif /* APP_SD_SELFTEST_ENABLE */
+
 /**
   * @brief  创建 App 的三个任务
   * @retval 0 = 成功；1 = 有任务创建失败
@@ -443,6 +505,26 @@ uint8_t App_TasksCreate(void)
         AppKeyTaskHandle   = NULL;
         return 1U;
     }
+
+#if APP_SD_SELFTEST_ENABLE
+    /* SD 自检任务：优先级最低，一次性，跑完自杀。
+     * ⚠️ 创建失败不算致命 —— 存储功能缺失不应该让整机起不来，
+     *    打个警告继续走（用户至少还能看到陀螺仪界面）。 */
+    AppSdTaskHandle = (osThreadId)xTaskCreateStatic(
+        (TaskFunction_t)StartAppSdTask,
+        APP_TASK_NAME_SD,
+        APP_TASK_STACK_SD_WORDS,
+        NULL,
+        (UBaseType_t)APP_TASK_PRIO_SD,
+        s_sd_stack,
+        &s_sd_tcb);
+
+    if (AppSdTaskHandle == NULL)
+    {
+        APP_Printf("[TASK] WARN: create %s failed (SD check skipped)\r\n",
+                   APP_TASK_NAME_SD);
+    }
+#endif /* APP_SD_SELFTEST_ENABLE */
 
     APP_Printf("[TASK] created (static): %s prio=%u stack=%uB, "
            "%s prio=%u stack=%uB, %s prio=%u stack=%uB, heap free %u B\r\n",

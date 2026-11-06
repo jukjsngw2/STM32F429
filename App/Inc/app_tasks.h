@@ -27,6 +27,7 @@ extern "C" {
 #define APP_TASK_NAME_KEY               "AppKeyTask"
 #define APP_TASK_NAME_HEART             "AppHeartTask"
 #define APP_TASK_NAME_TOUCH             "AppTouchTask"
+#define APP_TASK_NAME_SD                "AppSdTask"
 
 /**
   * @brief 栈大小（**字节**，人类直观单位）
@@ -59,10 +60,23 @@ extern "C" {
   */
 #define APP_TASK_STACK_TOUCH_BYTES      1024U
 
+/**
+  * @brief SD 卡自检任务栈
+  * @note  🔴 只需要 1024 B，因为 `FIL` 和 512 B 读写缓冲都做成了 static
+  *        （放在 app_sd_card.c 的 .bss 里），没有压在栈上。
+  *        如果哪天改成局部 FIL，这个栈至少要 2048 B —— `FIL` 在
+  *        `_FS_TINY = 0` 时内含 512 B 扇区缓冲，一个就吃掉半条命。
+  *
+  *        任务本身是一次性的：跑完自检就 vTaskDelete(NULL) 自杀，
+  *        栈和 TCB 会一直占着 .bss（静态创建不会回收），但不再消耗 CPU。
+  */
+#define APP_TASK_STACK_SD_BYTES         1024U
+
 /** @brief 字节 → word 换算，供 xTaskCreateStatic 使用（单位是 word，不是字节） */
 #define APP_TASK_STACK_KEY_WORDS        (APP_TASK_STACK_KEY_BYTES / 4U)
 #define APP_TASK_STACK_HEART_WORDS      (APP_TASK_STACK_HEART_BYTES / 4U)
 #define APP_TASK_STACK_TOUCH_WORDS      (APP_TASK_STACK_TOUCH_BYTES / 4U)
+#define APP_TASK_STACK_SD_WORDS         (APP_TASK_STACK_SD_BYTES / 4U)
 
 /**
   * @brief 任务优先级（FreeRTOS **原生值**，合法范围 0~6，0 保留给 IDLE）
@@ -81,6 +95,14 @@ extern "C" {
 #define APP_TASK_PRIO_KEY               5U
 #define APP_TASK_PRIO_HEART             2U
 #define APP_TASK_PRIO_TOUCH             5U
+
+/**
+  * @brief SD 自检任务优先级，比心跳还低
+  * @note  它是一次性任务：跑一遍（约 0.3~1 秒，含 SD 初始化和文件操作）
+  *        就退出。用最低优先级是为了不打断按键/触摸/LVGL 刷新 ——
+  *        自检慢一点无所谓，界面卡一下用户立刻能感觉到。
+  */
+#define APP_TASK_PRIO_SD                1U
 
 /**
   * @brief 触摸任务两次读点的最小间隔（ms）

@@ -15,6 +15,7 @@
 | 想规划四个项目的顺序和工期 | [docs/02-roadmap.md](docs/02-roadmap.md) |
 | 不知道文件该放哪个目录 | [docs/03-repo-layout.md](docs/03-repo-layout.md) |
 | 不知道 Git 该怎么用 | [docs/04-git-workflow.md](docs/04-git-workflow.md) |
+| 要画扩展底板（电源怎么分、线怎么接） | [docs/05-shield-pcb.md](docs/05-shield-pcb.md) |
 | 卡住了想放弃 | [docs/appendix/C-risk-exit.md](docs/appendix/C-risk-exit.md) |
 | 要做简历 | [docs/appendix/D-glossary-rubric.md](docs/appendix/D-glossary-rubric.md) |
 
@@ -145,6 +146,7 @@ B0 基建 ──→ P1 姿态仪 ──→ P2 游戏机 ──→ P3 USB 复合 
 | [docs/02-roadmap.md](docs/02-roadmap.md) | 四项目路线、Gate 判据、双节奏工期 |
 | [docs/03-repo-layout.md](docs/03-repo-layout.md) | 目录分工、CMake 加共享代码、`.gitignore` |
 | [docs/04-git-workflow.md](docs/04-git-workflow.md) | Git 命令：初始化、日常三连、分支、tag、回退、五个专属坑 |
+| [docs/05-shield-pcb.md](docs/05-shield-pcb.md) | **扩展底板**：实测电压、供电分配、连接器引脚、布局与分级装配 |
 | [docs/projects/B0-bsp.md](docs/projects/B0-bsp.md) | 基建：SDRAM / LTDC / DMA2D / 帧率基准 / LVGL |
 | [docs/projects/P1-imu-attitude.md](docs/projects/P1-imu-attitude.md) | 3D 姿态仪：SPI + 四元数 + Mahony |
 | [docs/projects/P2-handheld-game.md](docs/projects/P2-handheld-game.md) | 掌上游戏机：双缓冲 + 状态机 + FatFS |

@@ -41,6 +41,19 @@
   */
 #define SD_POWER_ON_CLOCKS      10U
 
+/**
+  * @brief 强制复位序列：CS 拉低发 8 字节、拉高再发 8 字节，重复 2 轮
+  * @note  针对"按复位键后卡不应答"。详见 SD_IO_Init() 里的说明。
+  */
+#define SD_RESET_CYCLES         2U
+#define SD_RESET_CLOCKS         8U
+
+/** @brief 初始化最多试几次。热复位时第一次握手常失败，重试比直接判死划算 */
+#define SD_INIT_TRIES           3U
+
+/** @brief 两次尝试之间的间隔（ms），给卡一点时间退出上次事务 */
+#define SD_RETRY_GAP_MS         10U
+
 /** @brief 单字节/单次 SPI 传输的 HAL 超时（ms）。1 字节而已，给足 100ms 很宽裕 */
 #define SD_SPI_TIMEOUT_MS       100U
 
@@ -95,12 +108,13 @@ static uint32_t sd_prescaler_to_div(uint32_t prescaler)
 /* Exported functions ---- 协议驱动要求的 4 个 IO 回调 -----------------------*/
 
 /**
-  * @brief  板级 IO 初始化：降速 + MISO 上拉 + 片选释放 + 80 个上电时钟
+  * @brief  板级 IO 初始化：降速 + MISO 上拉 + CS 翻转复位 + 上电时钟
   * @note   由 SD_Proto_Init() 在开头调用，不要手动调。
   */
 void SD_IO_Init(void)
 {
     uint32_t i;
+    uint32_t j;
 
     /* ① 先降速。此时 SPI 可能还停在 CubeMX 配的 42MHz 上，
      *    不先降下来的话，下面发的哑元字节就可能被卡当成非法时序。 */
@@ -135,7 +149,28 @@ void SD_IO_Init(void)
      *    卡当成命令的第一个字节。 */
     HAL_GPIO_WritePin(BSP_SD_CS_PORT, BSP_SD_CS_PIN, GPIO_PIN_SET);
 
-    /* ④ 80 个时钟让卡完成上电复位 */
+    /* ④ 🔴 强制复位序列：CS 拉低/拉高各发 8 字节，重复 2 轮。
+     *
+     *   只发 80 个时钟只够应付"刚上电"。按复位键时 SD 卡 VDD 一直没断，
+     *   卡可能停在上一次被中断的事务里，把后续字节当数据继续吃下去，
+     *   光靠 80 个时钟拉不回来 —— 现象是 CMD0 重试 100 次全失败（约 233ms），
+     *   必须整机断电才能恢复。CS 翻转能让卡结束当前事务。 */
+    for (i = 0U; i < SD_RESET_CYCLES; i++)
+    {
+        HAL_GPIO_WritePin(BSP_SD_CS_PORT, BSP_SD_CS_PIN, GPIO_PIN_RESET);
+        for (j = 0U; j < SD_RESET_CLOCKS; j++)
+        {
+            (void)SD_IO_WriteByte(SD_DUMMY_BYTE);
+        }
+
+        HAL_GPIO_WritePin(BSP_SD_CS_PORT, BSP_SD_CS_PIN, GPIO_PIN_SET);
+        for (j = 0U; j < SD_RESET_CLOCKS; j++)
+        {
+            (void)SD_IO_WriteByte(SD_DUMMY_BYTE);
+        }
+    }
+
+    /* ⑤ 再补 80 个时钟（CS 高），满足规范的上电时钟要求 */
     for (i = 0U; i < SD_POWER_ON_CLOCKS; i++)
     {
         (void)SD_IO_WriteByte(SD_DUMMY_BYTE);
@@ -203,23 +238,45 @@ uint8_t SD_IO_WriteByte(uint8_t Data)
 BSP_Status_t BSP_SD_Init(void)
 {
     uint32_t      t0;
+    uint32_t      tries;
     uint8_t       proto_ret;
 
     s_sd_inited = 0U;
 
     t0 = HAL_GetTick();
 
-    /* SD_Proto_Init 内部会先调 SD_IO_Init()（降速+上拉+80时钟），再走
-     * CMD0/CMD8/ACMD41 全套初始化。返回 MSD_OK(0) 表示卡已进入传输状态。 */
-    proto_ret = SD_Proto_Init();
+    /* 🔴 最多试 3 次。每次都会重走 SD_IO_Init（降速 + CS 翻转复位 + 上电时钟），
+     *    再走完整的 CMD0/CMD8/ACMD41。热复位时第一次握手失败很常见，
+     *    而失败一次要 233ms、成功只要几 ms，重试比直接判死划算。 */
+    proto_ret = BSP_SD_ERROR;
+
+    for (tries = 1U; tries <= SD_INIT_TRIES; tries++)
+    {
+        proto_ret = SD_Proto_Init();
+
+        if (proto_ret == MSD_OK)
+        {
+            break;
+        }
+
+        BSP_LOG("SD: proto init try %lu/%lu failed (ret=%u)",
+                (unsigned long)tries, (unsigned long)SD_INIT_TRIES,
+                (unsigned)proto_ret);
+
+        if (tries < SD_INIT_TRIES)
+        {
+            BSP_DelayMs(SD_RETRY_GAP_MS);
+        }
+    }
 
     if (proto_ret != MSD_OK)
     {
         /* 打耗时很重要：卡没插时几次就返回（<50ms），
          * 卡应答但握手失败会拖到几百 ms，SPI 完全不通则每次 HAL 超时
          * 100ms 累加。三种情况的耗时区间不重叠，一眼能分清。 */
-        BSP_LOG("SD: proto init FAILED (ret=%u) after %lu ms",
+        BSP_LOG("SD: proto init FAILED (ret=%u) after %lu tries, %lu ms",
                 (unsigned)proto_ret,
+                (unsigned long)SD_INIT_TRIES,
                 (unsigned long)(HAL_GetTick() - t0));
         return BSP_ERR_HAL;
     }

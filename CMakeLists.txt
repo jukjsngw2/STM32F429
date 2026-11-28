@@ -83,6 +83,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # app_test_sensor.c     编码器 / AHT20 / BMP280
     # app_test_eeprom.c     AT24C64 跨页读写校验
     # app_test_jy901s.c     JY901S 串口姿态（收 2 秒帧）
+    # app_test_flash.c      W25Q64 擦写校验（最后一个扇区）
     # app_freertos_hooks.c  FreeRTOS 故障钩子（栈溢出 / 堆耗尽），强符号覆盖 freertos.c 的 weak
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_freertos_hooks.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_test_runner.c
@@ -90,6 +91,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_test_max30100.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_test_sensor.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_test_eeprom.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_test_flash.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_test_jy901s.c
 
     # ---- BSP 板级：绑本板引脚的部分 ----
@@ -118,6 +120,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_at24c64.c
     # bsp_jy901s.c     JY901S 姿态模块（UART5），占全局 UART RX 回调
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_jy901s.c
+    # bsp_w25q64.c     SPI NOR Flash（与 TF 卡共用 SPI4，片选 PE3）
+    ${CMAKE_CURRENT_SOURCE_DIR}/BSP/u429_disco_01/Src/bsp_w25q64.c
 
     # ---- BSP 芯片级：与引脚无关的器件驱动 ----
     # ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Components/l3gd20/src/l3gd20.c

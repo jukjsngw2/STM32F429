@@ -52,6 +52,7 @@ static const AppTestItem_t s_test_table[] =
     { "AHT20  ", App_Test_AHT20     },
     { "BMP280 ", App_Test_BMP280    },
     { "EEPROM ", App_Test_EEPROM    },
+    { "W25Q64 ", App_Test_Flash     },
     { "JY901S ", App_Test_JY901S    },
     { "SDCARD ", App_Test_SDCard    },
     { "MAX3010", App_Test_MAX30100  },

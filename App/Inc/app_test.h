@@ -148,6 +148,14 @@ BSP_Status_t App_Test_BMP280(void);
 BSP_Status_t App_Test_EEPROM(void);
 
 /**
+  * @brief W25Q64：擦最后一个扇区 → 校验 0xFF → 跨页写 512B → 回读比对
+  * @retval BSP_OK / BSP_ERR_ID / BSP_ERR_HAL / BSP_ERR_TIMEOUT / BSP_ERR_VERIFY
+  * @note   与 TF 卡共用 SPI4，片选 PE3。
+  *         ⚠️ 会擦除 0x7FF000 这个 4KB 扇区（末尾，一般空着）。
+  */
+BSP_Status_t App_Test_Flash(void);
+
+/**
   * @brief JY901S：收 2 秒串口帧，打姿态角 + 加速度模长
   * @retval BSP_OK（含"有帧但缺 0x53"的 WARN）/ BSP_ERR_HAL / BSP_ERR_TIMEOUT
   * @note   一帧都没收对时返回 BSP_ERR_TIMEOUT，并打印接线排查清单。

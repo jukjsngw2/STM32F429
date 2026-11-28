@@ -801,27 +801,16 @@ BSP_Status_t BSP_Touch_Init(void)
         return BSP_ERR_HAL;
     }
 
-    /* 静态二值信号量创建出来是空的，保持空即可（上电必然无触摸事件）。 */
-    if (s_sem == NULL)
-    {
-        s_sem = xSemaphoreCreateBinaryStatic(&s_sem_obj);
-        if (s_sem == NULL)
-        {
-            BSP_LOG("TOUCH: xSemaphoreCreateBinaryStatic failed");
-            return BSP_ERR_HAL;
-        }
-    }
-    else
-    {
-        (void)xSemaphoreTake(s_sem, 0U);    /* 重复 Init：清掉可能残留的令牌 */
-    }
-
-    /* 清 EXTI 挂起位，避免使能中断瞬间误触发 */
-    __HAL_GPIO_EXTI_CLEAR_IT(BSP_TOUCH_INT_PIN);
+    /* 信号量不在这里建 —— 本函数可能在调度器启动前被调用，而
+     * xSemaphoreCreateBinaryStatic 内部要进 taskENTER_CRITICAL()：那时
+     * uxCriticalNesting 是 0xAAAAAAAA，退出后不恢复中断，BASEPRI 卡在 0x50，
+     * TIM6/HAL_Delay/I2C 超时全部失效。改由 WaitEvent 首次调用时懒创建。
+     *
+     * 中断也一并延后使能：ISR 里要先有信号量才能给令牌，否则挂起位清不干净，
+     * 电平型 INT 会反复触发。 */
 
     /* 运行期重设 NVIC 优先级，防 .ioc 被改成低于 configMAX_SYSCALL_INTERRUPT_PRIORITY */
     HAL_NVIC_SetPriority(BSP_TOUCH_INT_EXTI_IRQn, BSP_TOUCH_IRQ_PRIORITY, 0U);
-    HAL_NVIC_EnableIRQ(BSP_TOUCH_INT_EXTI_IRQn);
 
     s_last_x = 0U;
     s_last_y = 0U;
@@ -1042,9 +1031,23 @@ uint8_t BSP_Touch_WaitEvent(uint32_t timeout_ms)
 {
     TickType_t wait;
 
-    if ((s_ready == 0U) || (s_sem == NULL))
+    if (s_ready == 0U)
     {
         return 0U;
+    }
+
+    /* 首次等待时建信号量并放行中断。本函数只在任务上下文调用，调度器已启动，
+     * 进临界区是安全的（Init 里不能建，见 BSP_Touch_Init 的说明）。 */
+    if (s_sem == NULL)
+    {
+        s_sem = xSemaphoreCreateBinaryStatic(&s_sem_obj);
+        if (s_sem == NULL)
+        {
+            return 0U;
+        }
+
+        __HAL_GPIO_EXTI_CLEAR_IT(BSP_TOUCH_INT_PIN);
+        HAL_NVIC_EnableIRQ(BSP_TOUCH_INT_EXTI_IRQn);
     }
 
     wait = (timeout_ms == 0xFFFFFFFFU) ? portMAX_DELAY

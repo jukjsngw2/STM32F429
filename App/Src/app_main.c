@@ -52,10 +52,14 @@ typedef struct
   *
   * @note  顺序有依赖，不能随意调换：
   *          - LED 只依赖 GPIO，最先（后面所有模块失败都要靠它报信）
-  *          - 🔴 **SDRAM 必须排在 KEY 之前**：KEY_Init 里的 xQueueCreateStatic()
-  *            是 FreeRTOS API，调用后中断被故意关闭直到首个任务运行，
-  *            此时依赖 tick 的延时（SDRAM 上电序列要等 100ms）会永久死等。
   *          - SDRAM 必须在 LCD 之前（帧缓冲放在 SDRAM 里）
+  *
+  *        🔴 本表里的 init 一律不得调用 FreeRTOS API（队列/信号量/互斥量）。
+  *           调度器启动前进临界区，`uxCriticalNesting` 是 0xAAAAAAAA，退出时
+  *           不满足 ==0 也就不会恢复中断 → BASEPRI 永久停在 0x50，TIM6 停摆，
+  *           此后任何 HAL_Delay / I2C 超时都会死等。
+  *           相关对象（KEY 队列、TOUCH 信号量、printf 互斥量）已全部改成懒创建，
+  *           只在使用它们的任务里建。
   *
   *        fatal 语义：LED/SDRAM/LCD 失败 → 致命（没灯没屏等于瞎子）；
   *        KEY/TOUCH/GYRO 失败 → 非致命，任务侧会跳过，不会崩。
@@ -307,18 +311,13 @@ App_Status_t App_Init(void)
 {
     app_print_banner();
 
-    /* ⚠️⚠️ 时基检查必须放在 BSP 初始化**之前**
+    /* 自检排在 BSP 之前：它是唯一在屏幕点亮前就能报"时基死了"的位置，
+     * 失败就两灯同步快闪停机（此时串口可能还没接）。
      *
-     * FreeRTOS 规则：任何 API 一旦在调度器启动前被调用，中断就被故意关掉，
-     * 直到第一个任务开始执行才恢复。本工程 BSP_KEY_Init() 内部要
-     * xQueueCreateStatic()，所以它之后 HAL 时基（uwTick / HAL_Delay）会冻住。
-     *
-     * 两条纪律：
-     *   ① 所有需要"等真实时间"的动作，必须排在第一次 FreeRTOS API 之前
-     *   ② 第一次 FreeRTOS API 之后、osKernelStart() 之前，一个字都不要多写
-     *
-     * 🔴 现在的自检不依赖 tick 也能跑（延时走 DWT），但**放这里依然是对的**：
-     *    它是唯一能在 tick 尚未被冻住时确认"TIM6 起来了吗"的地方。 */
+     * 🔴 现在 App_Init() 全程不调 FreeRTOS API（三个对象都改成了懒创建），
+     *    所以这里以及后面整段 HAL_Delay 都是可用的。
+     *    一旦有人往 s_bsp_init_table 里塞回队列/信号量/互斥量的创建，
+     *    tick 会从那一刻起冻住，后面全变成死等 —— 见该表的说明。 */
     if (app_led_selftest() == 0U)
     {
         printf("[APP] FATAL: HAL tick did not advance during self-test!\r\n");

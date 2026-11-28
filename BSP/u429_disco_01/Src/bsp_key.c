@@ -98,18 +98,14 @@ BSP_Status_t BSP_KEY_Init(void)
     /* ① 清状态。stable 一律从 0 起：上电没按键就是松开态 */
     ctx->last_raw    = 0U;
     ctx->stable      = 0U;
-    ctx->stable_tick = HAL_GetTick();    /* ② 建静态队列（重复 Init 只清空，不重建） */
-    if (s_queue == NULL)
-    {
-        s_queue = xQueueCreateStatic(BSP_KEY_QUEUE_SIZE, sizeof(uint8_t),
-                                     s_queue_buf, &s_queue_obj);
-        if (s_queue == NULL)
-        {
-            BSP_LOG("KEY: xQueueCreateStatic failed");
-            return BSP_ERR_HAL;
-        }
-    }
-    else
+    ctx->stable_tick = HAL_GetTick();
+
+    /* ② 队列**不在这里建**。本函数可能在调度器启动前被调用，
+     *    而 xQueueCreateStatic 内部要进 taskENTER_CRITICAL() —— 那时
+     *    uxCriticalNesting 是 0xAAAAAAAA，退出后不恢复中断，BASEPRI 卡在 0x50，
+     *    TIM6/HAL_Delay/I2C 超时全部失效。改由 WaitEvent 首次调用时懒创建。
+     *    重复 Init 只清空已有队列。 */
+    if (s_queue != NULL)
     {
         (void)xQueueReset(s_queue);
     }
@@ -135,6 +131,19 @@ BSP_KEY_Event_t BSP_KEY_WaitEvent(BSP_KEY_Id_t id, uint32_t timeout_ms)
     if ((s_ready == 0U) || (id >= BSP_KEY_COUNT))
     {
         return BSP_KEY_EVENT_NONE;
+    }
+
+    /* 队列懒创建：本函数只在任务上下文调用，此时调度器已启动，
+     * 建队列进临界区是安全的（Init 里不能建，见 BSP_KEY_Init 的说明）。 */
+    if (s_queue == NULL)
+    {
+        s_queue = xQueueCreateStatic(BSP_KEY_QUEUE_SIZE, sizeof(uint8_t),
+                                     s_queue_buf, &s_queue_obj);
+        if (s_queue == NULL)
+        {
+            BSP_LOG("KEY: xQueueCreateStatic failed");
+            return BSP_KEY_EVENT_NONE;
+        }
     }
 
     for (;;)

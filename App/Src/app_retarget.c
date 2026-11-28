@@ -35,8 +35,10 @@
 
 /**
   * @brief printf 互斥量（静态分配，不吃 heap，创建不会失败）
-  * @note  ⚠️ 调度器启动前创建也可：xSemaphoreCreateMutexStatic 只写内存、
-  *        不依赖 tick。
+  * @note  🔴 只能在调度器启动后创建。xSemaphoreCreateMutexStatic 内部会进
+  *        taskENTER_CRITICAL()，而调度器启动前 uxCriticalNesting 是 0xAAAAAAAA，
+  *        退出临界区不满足 ==0 的条件、不会恢复中断 → BASEPRI 永久停在 0x50，
+  *        TIM6（HAL 时基）从此不响应，HAL_Delay 死等。
   */
 static StaticSemaphore_t s_print_mutex_obj;
 static SemaphoreHandle_t s_print_mutex = NULL;
@@ -46,10 +48,12 @@ static SemaphoreHandle_t s_print_mutex = NULL;
 /**
   * @brief  懒创建互斥量
   * @note   不依赖特定 Init 时机 —— 无论谁第一个 printf 都能拿到锁对象。
+  *         🔴 调度器未启动时直接放弃创建：此时只有一个上下文，不需要锁。
   */
 static void retarget_mutex_init(void)
 {
-    if (s_print_mutex == NULL)
+    if ((s_print_mutex == NULL) &&
+        (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED))
     {
         s_print_mutex = xSemaphoreCreateMutexStatic(&s_print_mutex_obj);
     }

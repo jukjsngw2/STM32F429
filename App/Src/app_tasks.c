@@ -138,10 +138,20 @@ void StartAppKeyTask(void const *argument)
 
     for (;;)
     {
+        BSP_KEY_Id_t id;
+
         /* 永久阻塞：没按键时本任务不占 CPU。内部每 2ms 醒一次做消抖采样。 */
-        if (BSP_KEY_WaitEvent(BSP_KEY_B1, 0xFFFFFFFFU) != BSP_KEY_EVENT_NONE)
+        if (BSP_KEY_WaitAny(BSP_KEY_MASK_ALL, &id, 0xFFFFFFFFU) == BSP_KEY_EVENT_PRESS)
         {
-            app_key_on_press();
+            if (id == BSP_KEY_B1)
+            {
+                app_key_on_press();
+            }
+            else
+            {
+                /* 五键组暂时只报事件，等 P2 游戏机再接动作 */
+                APP_Printf("[KEY] %s pressed\r\n", BSP_KEY_Name(id));
+            }
         }
     }
 }

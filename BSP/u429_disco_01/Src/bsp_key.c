@@ -30,7 +30,24 @@ typedef struct
     uint32_t stable_tick;   /**< 电平最后一次变化的时刻 */
 } BSP_KEY_Ctx_t;
 
+/** @brief 按键 -> 端口/引脚。顺序必须与 BSP_KEY_Id_t 一致 */
+typedef struct
+{
+    GPIO_TypeDef *port;
+    uint16_t      pin;
+} BSP_KEY_Hw_t;
+
 /* Private variables ---------------------------------------------------------*/
+
+static const BSP_KEY_Hw_t s_key_hw[BSP_KEY_COUNT] =
+{
+    { BSP_KEY_B1_PORT,    BSP_KEY_B1_PIN    },
+    { BSP_KEY_UP_PORT,    BSP_KEY_UP_PIN    },
+    { BSP_KEY_DOWN_PORT,  BSP_KEY_DOWN_PIN  },
+    { BSP_KEY_LEFT_PORT,  BSP_KEY_LEFT_PIN  },
+    { BSP_KEY_RIGHT_PORT, BSP_KEY_RIGHT_PIN },
+    { BSP_KEY_OK_PORT,    BSP_KEY_OK_PIN    },
+};
 
 static BSP_KEY_Ctx_t  s_key_ctx[BSP_KEY_COUNT];
 static uint8_t        s_ready = 0U;
@@ -45,9 +62,7 @@ static QueueHandle_t  s_queue = NULL;
 /** @brief 读原始电平，1 = 按下 */
 static uint8_t key_read_raw(BSP_KEY_Id_t id)
 {
-    (void)id;   /* 本板只有 B1；留参数是为了加键时不改函数体 */
-
-    return (HAL_GPIO_ReadPin(BSP_KEY_B1_PORT, BSP_KEY_B1_PIN) == BSP_KEY_LEVEL_PRESSED)
+    return (HAL_GPIO_ReadPin(s_key_hw[id].port, s_key_hw[id].pin) == BSP_KEY_LEVEL_PRESSED)
            ? 1U : 0U;
 }
 
@@ -91,14 +106,17 @@ static uint8_t key_settle(BSP_KEY_Id_t id)
 
 BSP_Status_t BSP_KEY_Init(void)
 {
-    BSP_KEY_Ctx_t *ctx = &s_key_ctx[BSP_KEY_B1];
+    uint32_t i;
 
     s_ready = 0U;
 
     /* ① 清状态。stable 一律从 0 起：上电没按键就是松开态 */
-    ctx->last_raw    = 0U;
-    ctx->stable      = 0U;
-    ctx->stable_tick = HAL_GetTick();
+    for (i = 0U; i < (uint32_t)BSP_KEY_COUNT; i++)
+    {
+        s_key_ctx[i].last_raw    = 0U;
+        s_key_ctx[i].stable      = 0U;
+        s_key_ctx[i].stable_tick = HAL_GetTick();
+    }
 
     /* ② 队列**不在这里建**。本函数可能在调度器启动前被调用，
      *    而 xQueueCreateStatic 内部要进 taskENTER_CRITICAL() —— 那时
@@ -124,11 +142,23 @@ BSP_Status_t BSP_KEY_Init(void)
 
 BSP_KEY_Event_t BSP_KEY_WaitEvent(BSP_KEY_Id_t id, uint32_t timeout_ms)
 {
-    uint8_t    dummy;
-    uint32_t   elapsed  = 0U;
-    uint8_t    infinite = (timeout_ms == 0xFFFFFFFFU) ? 1U : 0U;
+    /* 单键就是"mask 里只有它"的特例，实现走同一份 */
+    if ((uint32_t)id >= (uint32_t)BSP_KEY_COUNT)
+    {
+        return BSP_KEY_EVENT_NONE;
+    }
 
-    if ((s_ready == 0U) || (id >= BSP_KEY_COUNT))
+    return BSP_KEY_WaitAny(BSP_KEY_MASK(id), NULL, timeout_ms);
+}
+
+BSP_KEY_Event_t BSP_KEY_WaitAny(uint32_t mask, BSP_KEY_Id_t *out_id, uint32_t timeout_ms)
+{
+    uint8_t  id_byte;
+    uint32_t elapsed  = 0U;
+    uint8_t  infinite = (timeout_ms == 0xFFFFFFFFU) ? 1U : 0U;
+    uint32_t i;
+
+    if ((s_ready == 0U) || (mask == 0U))
     {
         return BSP_KEY_EVENT_NONE;
     }
@@ -148,17 +178,36 @@ BSP_KEY_Event_t BSP_KEY_WaitEvent(BSP_KEY_Id_t id, uint32_t timeout_ms)
 
     for (;;)
     {
-        /* 先采样：中断只是让 xQueueReceive 早点返回，状态推进靠这一步 */
-        if (key_settle(id) != 0U)
+        /* 把 mask 里所有键各采样一次。队列里存**键号**而不是"有事件"的哑元 ——
+         * 只存 1 的话，多键共用队列时会把 A 键的事件当成 B 键的。 */
+        for (i = 0U; i < (uint32_t)BSP_KEY_COUNT; i++)
         {
-            dummy = 1U;
-            (void)xQueueSend(s_queue, &dummy, 0U);
+            if ((mask & BSP_KEY_MASK(i)) == 0U)
+            {
+                continue;
+            }
+
+            if (key_settle((BSP_KEY_Id_t)i) != 0U)
+            {
+                id_byte = (uint8_t)i;
+                (void)xQueueSend(s_queue, &id_byte, 0U);
+            }
         }
 
-        /* 队列有货说明按下已确认 */
-        if (xQueueReceive(s_queue, &dummy, pdMS_TO_TICKS(BSP_KEY_POLL_MS)) == pdPASS)
+        /* 中断只是让 xQueueReceive 早点返回，状态推进靠上面这一步 */
+        if (xQueueReceive(s_queue, &id_byte, pdMS_TO_TICKS(BSP_KEY_POLL_MS)) == pdPASS)
         {
-            return BSP_KEY_EVENT_PRESS;
+            /* 正常只会取到 mask 内的键；万一另一路等待者留了别的，丢弃重等 */
+            if (((uint32_t)id_byte < (uint32_t)BSP_KEY_COUNT) &&
+                ((mask & BSP_KEY_MASK(id_byte)) != 0U))
+            {
+                if (out_id != NULL)
+                {
+                    *out_id = (BSP_KEY_Id_t)id_byte;
+                }
+
+                return BSP_KEY_EVENT_PRESS;
+            }
         }
 
         if (infinite != 0U)
@@ -172,6 +221,21 @@ BSP_KEY_Event_t BSP_KEY_WaitEvent(BSP_KEY_Id_t id, uint32_t timeout_ms)
             return BSP_KEY_EVENT_NONE;
         }
     }
+}
+
+const char *BSP_KEY_Name(BSP_KEY_Id_t id)
+{
+    static const char *const names[BSP_KEY_COUNT] =
+    {
+        "B1", "UP", "DOWN", "LEFT", "RIGHT", "OK"
+    };
+
+    if ((uint32_t)id >= (uint32_t)BSP_KEY_COUNT)
+    {
+        return "?";
+    }
+
+    return names[id];
 }
 
 uint8_t BSP_KEY_IsPressed(BSP_KEY_Id_t id)

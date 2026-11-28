@@ -47,17 +47,32 @@ static uint8_t s_readback[EEPROM_TEST_LEN];   /**< 回读结果 */
 
 /* Private functions ---------------------------------------------------------*/
 
-/** @brief 打一行十六进制，失败时用来对比 */
+/** @brief 打一行十六进制，失败时用来对比
+  * @note  🔴 必须拼成一行再一次性输出。逐字节调 APP_Printf 时锁是**每次释放**的，
+  *        别的任务能插进来把这一行劈成两半（日志里出现过
+  *        `[BSP] AT24C64: ready [EEPROM] original: ...` 这种串行）。
+  */
 static void eeprom_dump(const char *tag, const uint8_t *p, uint16_t len)
 {
+    char     line[128];
+    size_t   pos;
     uint16_t i;
 
-    APP_Printf("[EEPROM] %s:", tag);
-    for (i = 0U; i < len; i++)
+    pos = (size_t)snprintf(line, sizeof(line), "[EEPROM] %s:", tag);
+
+    for (i = 0U; (i < len) && (pos < sizeof(line)); i++)
     {
-        APP_Printf(" %02X", (unsigned)p[i]);
+        int w = snprintf(line + pos, sizeof(line) - pos, " %02X", (unsigned)p[i]);
+
+        if (w <= 0)
+        {
+            break;
+        }
+
+        pos += (size_t)w;
     }
-    APP_Printf("\r\n");
+
+    APP_Printf("%s\r\n", line);
 }
 
 /* Exported functions --------------------------------------------------------*/

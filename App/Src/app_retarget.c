@@ -29,6 +29,7 @@
 #include "bsp_uart.h"
 
 #include "FreeRTOS.h"
+#include "task.h"
 #include "semphr.h"
 
 /* Private variables ---------------------------------------------------------*/
@@ -49,14 +50,34 @@ static SemaphoreHandle_t s_print_mutex = NULL;
   * @brief  懒创建互斥量
   * @note   不依赖特定 Init 时机 —— 无论谁第一个 printf 都能拿到锁对象。
   *         🔴 调度器未启动时直接放弃创建：此时只有一个上下文，不需要锁。
+  *
+  * @note   🔴 必须双检 + 临界区。两个任务可能同时第一次 printf：
+  *         都看到 `s_print_mutex == NULL`、都去创建，而静态方式用的是**同一块**
+  *         `s_print_mutex_obj` —— 后一次创建会把队列计数重置成"可用"，
+  *         把先进入者的占用抹掉，两个任务于是同时进 vprintf。
+  *         后果不是简单的字交错：两个 `HAL_UART_Transmit()` 并发，第二个
+  *         直接返回 `HAL_BUSY`，而 `_write` 是静默吞掉的 —— 表现是**整段日志丢失**。
   */
 static void retarget_mutex_init(void)
 {
-    if ((s_print_mutex == NULL) &&
-        (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED))
+    if (s_print_mutex != NULL)
     {
-        s_print_mutex = xSemaphoreCreateMutexStatic(&s_print_mutex_obj);
+        return;
     }
+
+    if (xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED)
+    {
+        return;
+    }
+
+    taskENTER_CRITICAL();
+    {
+        if (s_print_mutex == NULL)
+        {
+            s_print_mutex = xSemaphoreCreateMutexStatic(&s_print_mutex_obj);
+        }
+    }
+    taskEXIT_CRITICAL();
 }
 
 /* Exported functions --------------------------------------------------------*/

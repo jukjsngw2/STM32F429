@@ -172,7 +172,9 @@ BSP_Status_t BSP_JY901S_Init(void)
         return BSP_ERR_HAL;
     }
 
-    BSP_LOG("JY901S: RX started (115200, 11-byte frames)");
+    /* 打实际波特率，不要写死：CubeMX 里改过速率后，写死的字符串会误导排障 */
+    BSP_LOG("JY901S: RX started (%lu, 11-byte frames)",
+            (unsigned long)BSP_JY901S_UART_HANDLE.Init.BaudRate);
     return BSP_OK;
 }
 

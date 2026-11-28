@@ -302,7 +302,7 @@ BSP_Status_t BSP_BMP280_Read(float *temperature, float *pressure_pa)
             return BSP_ERR_VERIFY;
         }
 
-        *pressure_pa = (float)p;
+        *pressure_pa = (float)p/256.0f;  /* 手册里说要除 256 才是 Pa */
     }
 
     return BSP_OK;

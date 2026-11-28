@@ -36,10 +36,11 @@ extern "C" {
 /* Exported constants --------------------------------------------------------*/
 
 /**
-  * @brief 7 位器件地址（SDO 接地）
+  * @brief 7 位器件地址（SDO 接 VDD / 悬空拉高 → 0x77；接地是 0x76）
   * @note  网上常见 `0xEC`，那是含读写位的 8 位写法。
+  *        本模块实测 0x77，改地址前先用 I2C 扫描确认。
   */
-#define BSP_BMP280_I2C_ADDR         0x76U
+#define BSP_BMP280_I2C_ADDR         0x77U
 
 /** @brief I2C 句柄（与 AHT20 / MAX30100 / AT24C64 共用） */
 #define BSP_BMP280_I2C_HANDLE       hi2c3
